@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>数据采集看板</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/dashboard.js" defer></script>
+  <script src="/assets/backfill.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-inner">
+      <a class="brand" href="/" aria-label="数据采集看板首页"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>采集运维</a>
+      <nav aria-label="看板导航">
+        <button class="tab selected" id="overview-tab" aria-controls="overview" aria-pressed="true">数据状态</button>
+        <button class="tab" id="jobs-tab" aria-controls="jobs" aria-pressed="false">回补记录</button>
+      </nav>
+      <div class="health" id="health" role="status"><span class="health-dot"></span><span id="health-text">H 机接单状态读取中</span></div>
+    </div>
+  </header>
+  <main>
+    <section id="overview">
+      <div class="heading">
+        <div><h1>数据采集看板</h1><p>各来源、业务表及账号的最新采集状态</p></div>
+        <div class="heading-actions"><button type="button" class="primary" id="open-backfill">数据回补</button><button type="button" class="secondary refresh" id="refresh"><span aria-hidden="true">↻</span> 刷新</button></div>
+      </div>
+      <div class="filters" aria-label="状态筛选">
+        <div class="date-field"><label for="period">业务期间 <span>北京时间</span></label><div class="date-controls"><select id="kind" aria-label="业务期间类型"><option value="day">按日</option><option value="month">按月</option></select><input id="period" type="date" required></div></div>
+        <div><label for="source">来源</label><select id="source"><option value="">全部来源</option></select></div>
+        <div><label for="search-table">库表</label><input id="search-table" type="search" placeholder="搜索库名或表名" autocomplete="off"></div>
+        <div><label for="search-account">账号</label><input id="search-account" type="search" placeholder="搜索名称或账号 ID" autocomplete="off"></div>
+      </div>
+      <div id="cards" class="cards" aria-label="按采集状态筛选"></div>
+      <div id="overview-error" class="notice error" role="alert" hidden></div>
+      <section class="panel" aria-labelledby="table-heading">
+        <div class="panel-heading"><div><h2 id="table-heading">库表明细</h2><p id="summary" aria-live="polite">正在读取台账…</p></div><button type="button" class="text-button" id="clear-state" hidden>清除状态筛选</button></div>
+        <div id="groups"></div>
+        <div id="paging" class="paging" hidden><button type="button" class="secondary" id="previous">上一页</button><span id="page-text"></span><button type="button" class="secondary" id="next">下一页</button></div>
+      </section>
+      <p class="foot" id="last-update"></p>
+    </section>
+    <section id="jobs" hidden>
+      <div class="heading"><div><h1>回补记录</h1><p>查看派单、执行和原表核验进度</p></div><button type="button" class="secondary refresh" id="refresh-jobs"><span aria-hidden="true">↻</span> 刷新</button></div>
+      <div id="jobs-error" class="notice error" role="alert" hidden></div>
+      <section class="panel" aria-labelledby="jobs-heading"><div class="panel-heading"><div><h2 id="jobs-heading">最近的回补任务</h2><p>北京时间</p></div></div><div id="jobs-list"></div></section>
+    </section>
+  </main>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <form id="confirm-form">
+      <h2 id="confirm-title">数据回补</h2>
+      <p class="foot">选好要处理的数据，系统会先检查能否回补。</p>
+      <div class="backfill-fields">
+        <div><label for="backfill-source">来源电脑</label><select id="backfill-source" required></select></div>
+        <div><label for="backfill-period">业务日期</label><input id="backfill-period" type="date" required></div>
+        <div class="full"><label for="backfill-table">要处理的数据</label><select id="backfill-table" required></select></div>
+        <div class="full"><label for="backfill-account">账号</label><select id="backfill-account" required></select></div>
+      </div>
+      <div id="backfill-result" class="backfill-result" aria-live="polite" hidden></div>
+      <p class="notice error" id="confirm-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button type="button" class="secondary" id="cancel">关闭</button><button type="submit" class="primary" id="submit" hidden disabled>开始回补</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

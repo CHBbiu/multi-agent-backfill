@@ -1,0 +1,53 @@
+--- a/i_ai_link.py
++++ b/i_ai_link.py
+@@ -214,12 +214,40 @@
+     return proposal, root, command
+ 
+ 
++def resolve_ap019(scope):
++    table = 'vipshop_settlement_sales_discount_detail_daily'
++    if scope['account_id'] != 49 or scope['table'] not in {table, f'{DATABASE}.{table}'}:
++        raise Unavailable('production_scope_unsupported')
++    day = date.fromisoformat(scope['business_day']).isoformat()
++    wrapper = HUB / 'scripts/run_vipshop_ap019_daily.ps1'
++    if not wrapper.is_file():
++        raise Unavailable('production_route_unavailable')
++    schedules = powershell_output(
++        "$ErrorActionPreference='Stop'; "
++        "$tasks=Get-ScheduledTask -TaskName 'RPA-Before7-Vipshop-AP019-Daily','DProjectRPA-VipshopAP019-D2'; "
++        "if($tasks.State -contains 'Running' -or $tasks.State -contains 'Queued'){'busy'}"
++        "elseif($tasks.State -contains 'Ready'){'ready'}else{'unavailable'}"
++    )
++    if schedules.strip() != 'ready':
++        raise Unavailable('production_busy' if schedules.strip() == 'busy' else 'production_route_unavailable')
++    powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
++    command = [str(powershell), '-NoProfile', '-NonInteractive', '-Command',
++               f"& '.\\scripts\\run_vipshop_ap019_daily.ps1' -ExtraArgs @('run','--scheduled','--account','49','--date','{day}'); exit $LASTEXITCODE"]
++    proposal = dict(protocol=PROTOCOL, job_code=scope['job_code'], entry=wrapper.name,
++                    database=DATABASE, table=table, date_column='order_time', account_column='source_account_id',
++                    account_value='49', account_id=49, audit_tables=[], account_access_verified=True,
++                    single_table=True, execution_ready=True, recovery_source='live')
++    return proposal, HUB, command
++
++
+ def resolve(scope):
+     job = scope['job_code']
+     if not NAME.fullmatch(job):
+         raise Unavailable('production_route_unavailable')
+     if job.startswith('five_rpa.xhs_orders.'):
+         return resolve_five_rpa_orders(scope)
++    if job == 'vipshop-vfs-ap019':
++        return resolve_ap019(scope)
+     catalog = json.loads(read_output([str(HUB_PYTHON), '-X', 'utf8', '-c', CATALOG, job], cwd=HUB))
+     if catalog is None:
+         raise Unavailable('production_route_unavailable')
+@@ -263,6 +291,9 @@
+     started = datetime.now(BEIJING).isoformat()
+     collector = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,
+                                stdout=audit, stderr=subprocess.STDOUT)
++    if scope['job_code'] == 'vipshop-vfs-ap019':
++        # The production wrapper already reports availability for the explicit date.
++        return 'completed' if collector.returncode == 0 else 'failed'
+     report = subprocess.run([str(HUB_PYTHON), '-X', 'utf8', '-m', 'src.availability', '--job', scope['job_code'],
+                              '--mode', 'run', '--exit-code', str(collector.returncode), '--started-at', started,
+                              '--date', day, '--account-id', str(scope['account_id'])],
