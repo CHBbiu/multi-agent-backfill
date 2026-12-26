@@ -111,6 +111,20 @@ class AdmissionEventTests(unittest.TestCase):
         self.assertEqual(current['blocker_code'], 'waiting')
         self.assertEqual(current['next_probe'], 60)
 
+    def test_queue_event_repairs_cleared_projection(self):
+        gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
+        with self.db:
+            dispatch.record_admission_event(
+                self.db, gap['id'], 'queued', outcome='waiting',
+                reason_code='queued_behind_unresolved_hold', next_probe=60)
+            self.db.execute('UPDATE gap SET next_probe=NULL WHERE id=?', (gap['id'],))
+            dispatch.record_admission_event(self.db, gap['id'], 'admission_attempt')
+        current = self.db.execute(
+            'SELECT blocker_code,next_probe FROM gap WHERE id=?', (gap['id'],)
+        ).fetchone()
+        self.assertEqual(current['blocker_code'], 'queued_behind_unresolved_hold')
+        self.assertEqual(current['next_probe'], 60)
+
     def test_late_blocker_does_not_reopen_terminal_gap(self):
         gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
         with self.db:

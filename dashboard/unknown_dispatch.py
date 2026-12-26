@@ -183,8 +183,18 @@ def record_admission_event(db, gap_id, stage, *, ref='', attempt=None, outcome='
             # A duplicate lifecycle callback can carry no retry time.  Never
             # erase a durable queue deadline in that case.  The terminal
             # stages below are the only transitions allowed to clear it.
-            if next_probe is None and current['next_probe'] is not None:
+            if next_probe is None:
                 next_probe = current['next_probe']
+                if next_probe is None and str(current['blocker_code'] or '').startswith('queued_'):
+                    # Recover the deadline from the immutable queue event if
+                    # another legacy callback already cleared the projection.
+                    queued = db.execute(
+                        """SELECT next_probe FROM admission_event
+                           WHERE gap_id=? AND stage='queued' AND next_probe IS NOT NULL
+                           ORDER BY created DESC,id DESC LIMIT 1""", (gap_id,)
+                    ).fetchone()
+                    if queued:
+                        next_probe = queued[0]
             db.execute('UPDATE gap SET blocker_code=?,next_probe=? WHERE id=?',
                        (reason_code or outcome or stage, next_probe, gap_id))
     elif stage == 'admission_attempt':
@@ -192,7 +202,19 @@ def record_admission_event(db, gap_id, stage, *, ref='', attempt=None, outcome='
         # rechecked.  Clearing it here made a blocked H/C gap look untracked
         # when the next cycle stopped before it could append the next queue
         # event.  A successful reservation still clears both fields below.
-        db.execute("UPDATE gap SET next_probe=NULL WHERE id=? AND blocker_code=''", (gap_id,))
+        current = db.execute('SELECT blocker_code,next_probe FROM gap WHERE id=?',
+                             (gap_id,)).fetchone()
+        if current and current['blocker_code']:
+            if current['next_probe'] is None and str(current['blocker_code']).startswith('queued_'):
+                queued = db.execute(
+                    """SELECT next_probe FROM admission_event
+                       WHERE gap_id=? AND stage='queued' AND next_probe IS NOT NULL
+                       ORDER BY created DESC,id DESC LIMIT 1""", (gap_id,)
+                ).fetchone()
+                if queued:
+                    db.execute('UPDATE gap SET next_probe=? WHERE id=?', (queued[0], gap_id))
+        else:
+            db.execute("UPDATE gap SET next_probe=NULL WHERE id=?", (gap_id,))
     elif stage in {'dispatch_created', 'started', 'terminal', 'released'}:
         db.execute("UPDATE gap SET blocker_code='',next_probe=NULL WHERE id=?", (gap_id,))
 
