@@ -174,8 +174,13 @@ def record_admission_event(db, gap_id, stage, *, ref='', attempt=None, outcome='
         (gap_id, ref or '', int(attempt), stage, outcome or '', reason_code or '',
          blocker_ref or '', evidence, next_probe, created if created is not None else time.time()))
     if stage in {'blocked', 'queued', 'scheduler_fault'}:
-        db.execute('UPDATE gap SET blocker_code=?,next_probe=? WHERE id=?',
-                   (reason_code or outcome or stage, next_probe, gap_id))
+        current = db.execute('SELECT state FROM gap WHERE id=?', (gap_id,)).fetchone()
+        # A late poll can still emit a stale blocker after the flight has
+        # reached a terminal state.  Keep the audit event, but do not put a
+        # live blocker back on a closed, recovered, or timed-out gap.
+        if current and current['state'] not in {'closed', 'recovered', 'timed_out'}:
+            db.execute('UPDATE gap SET blocker_code=?,next_probe=? WHERE id=?',
+                       (reason_code or outcome or stage, next_probe, gap_id))
     elif stage == 'admission_attempt':
         db.execute('UPDATE gap SET next_probe=NULL WHERE id=?', (gap_id,))
     elif stage in {'dispatch_created', 'started', 'terminal', 'released'}:

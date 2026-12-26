@@ -94,6 +94,21 @@ class AdmissionEventTests(unittest.TestCase):
         self.assertEqual(current['blocker_code'], 'queued_behind_running')
         self.assertEqual(current['next_probe'], 60)
 
+    def test_late_blocker_does_not_reopen_terminal_gap(self):
+        gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
+        with self.db:
+            self.db.execute("UPDATE gap SET state='timed_out',blocker_code='',next_probe=NULL WHERE id=?",
+                            (gap['id'],))
+            dispatch.record_admission_event(
+                self.db, gap['id'], 'blocked', outcome='pending_probe',
+                reason_code='resource_fingerprint_incomplete', next_probe=120)
+        current = self.db.execute(
+            'SELECT state,blocker_code,next_probe FROM gap WHERE id=?', (gap['id'],)
+        ).fetchone()
+        self.assertEqual(current['state'], 'timed_out')
+        self.assertEqual(current['blocker_code'], '')
+        self.assertIsNone(current['next_probe'])
+
 
 if __name__ == '__main__':
     unittest.main()
