@@ -915,7 +915,7 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
             return True
         candidate=json.loads(payload)
         decision=tracking_scope.guard_decision(tracked,tracking_scope.preview(candidate))
-        if decision.kind == tracking_scope.SAME:
+        if decision.kind in {tracking_scope.SAME, tracking_scope.UNKNOWN}:
             # A live original on the same source is a queue condition.  Keep
             # the candidate visible so the admission loop can persist it as
             # queued_behind_running and retry after that original exits.

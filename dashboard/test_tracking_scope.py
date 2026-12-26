@@ -190,3 +190,20 @@ class GuardDecisionRelevance(unittest.TestCase):
                                     account_id=82, business_day='2026-12-26', ledger_id=2))
         decision = ts.guard_decision([(peer, json.loads(peer['receipt']))], candidate)
         self.assertEqual(decision.kind, ts.DIFFERENT)
+
+    def test_ended_same_source_receipt_does_not_block_new_table(self):
+        import tracking_scope as ts
+        old_scope = dict(job_code='xhs-after-sale', table='xhs_platform_after_sales_order_detail',
+                         account_id=1, business_day='2026-12-26', ledger_id=1)
+        old = dict(ref='old', source='rpa_I', phase='execute', period_type='day',
+                   phase_contract=3, scope=old_scope)
+        packet = dict(req=old, guard=True,
+                      result={'ref': 'old', 'original_ended': True, 'no_inflight': True})
+        peer = dict(id='old', machine='tracking:old', source='rpa_I',
+                    phase='execute', tbl=old_scope['table'], scope=old_scope['table'],
+                    receipt=json.dumps(packet))
+        candidate = dict(source='rpa_I', phase='execute', phase_contract=3,
+                         scope=dict(job_code='xhs-merchant-order', table='xhs_merchant_order_detail',
+                                    account_id=82, business_day='2026-12-26', ledger_id=2))
+        decision = ts.guard_decision([(peer, packet)], candidate)
+        self.assertEqual(decision.kind, ts.DIFFERENT)

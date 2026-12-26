@@ -86,15 +86,17 @@ def guard_decision(tracked, req):
     """Return a structured reason while preserving the legacy ``guards`` API."""
     legacy = guards(tracked, req)
     table = (req.get('scope') or {}).get('table', '').split('.')[-1].casefold()
-    # Only a same-source or same-table hold can block this candidate.  The
-    # previous loop compared the candidate with every tracked receipt, so an
-    # unrelated old job with a missing browser profile made every new request
-    # report resource_fingerprint_incomplete.
+    # Only a same-table hold or a live same-source hold can block this
+    # candidate.  The previous loop compared the candidate with every tracked
+    # receipt, so an unrelated old job with a missing browser profile made new
+    # requests report resource_fingerprint_incomplete.
     relevant = []
     for peer, packet in tracked:
         old = packet.get('req') or {}
         old_table = (old.get('scope') or {}).get('table', '').split('.')[-1].casefold()
-        if old.get('source') != req.get('source') and old_table != table:
+        same_table = old_table == table
+        same_source_live = old.get('source') == req.get('source') and live(packet)
+        if not same_table and not same_source_live:
             continue
         relevant.append((peer, packet))
         decision = resource_decision(old, req, blocker_ref=peer['id'])
