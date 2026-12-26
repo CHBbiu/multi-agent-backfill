@@ -94,6 +94,23 @@ class AdmissionEventTests(unittest.TestCase):
         self.assertEqual(current['blocker_code'], 'queued_behind_running')
         self.assertEqual(current['next_probe'], 60)
 
+    def test_duplicate_blocker_cannot_erase_queue_deadline(self):
+        gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
+        with self.db:
+            dispatch.record_admission_event(
+                self.db, gap['id'], 'queued', outcome='waiting',
+                reason_code='queued_behind_unresolved_hold', next_probe=60)
+            # A late duplicate callback has no retry time.  The durable queue
+            # deadline must remain available for the next admission probe.
+            dispatch.record_admission_event(
+                self.db, gap['id'], 'blocked', outcome='waiting',
+                reason_code='waiting', next_probe=None)
+        current = self.db.execute(
+            'SELECT blocker_code,next_probe FROM gap WHERE id=?', (gap['id'],)
+        ).fetchone()
+        self.assertEqual(current['blocker_code'], 'waiting')
+        self.assertEqual(current['next_probe'], 60)
+
     def test_late_blocker_does_not_reopen_terminal_gap(self):
         gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
         with self.db:

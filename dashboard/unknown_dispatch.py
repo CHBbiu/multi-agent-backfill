@@ -174,11 +174,17 @@ def record_admission_event(db, gap_id, stage, *, ref='', attempt=None, outcome='
         (gap_id, ref or '', int(attempt), stage, outcome or '', reason_code or '',
          blocker_ref or '', evidence, next_probe, created if created is not None else time.time()))
     if stage in {'blocked', 'queued', 'scheduler_fault'}:
-        current = db.execute('SELECT state FROM gap WHERE id=?', (gap_id,)).fetchone()
+        current = db.execute('SELECT state,blocker_code,next_probe FROM gap WHERE id=?',
+                             (gap_id,)).fetchone()
         # A late poll can still emit a stale blocker after the flight has
         # reached a terminal state.  Keep the audit event, but do not put a
         # live blocker back on a closed, recovered, or timed-out gap.
         if current and current['state'] not in {'closed', 'recovered', 'timed_out'}:
+            # A duplicate lifecycle callback can carry no retry time.  Never
+            # erase a durable queue deadline in that case.  The terminal
+            # stages below are the only transitions allowed to clear it.
+            if next_probe is None and current['next_probe'] is not None:
+                next_probe = current['next_probe']
             db.execute('UPDATE gap SET blocker_code=?,next_probe=? WHERE id=?',
                        (reason_code or outcome or stage, next_probe, gap_id))
     elif stage == 'admission_attempt':
