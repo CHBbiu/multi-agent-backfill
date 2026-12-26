@@ -182,7 +182,11 @@ def record_admission_event(db, gap_id, stage, *, ref='', attempt=None, outcome='
             db.execute('UPDATE gap SET blocker_code=?,next_probe=? WHERE id=?',
                        (reason_code or outcome or stage, next_probe, gap_id))
     elif stage == 'admission_attempt':
-        db.execute('UPDATE gap SET next_probe=NULL WHERE id=?', (gap_id,))
+        # Keep a prior durable queue deadline while the candidate is being
+        # rechecked.  Clearing it here made a blocked H/C gap look untracked
+        # when the next cycle stopped before it could append the next queue
+        # event.  A successful reservation still clears both fields below.
+        db.execute("UPDATE gap SET next_probe=NULL WHERE id=? AND blocker_code=''", (gap_id,))
     elif stage in {'dispatch_created', 'started', 'terminal', 'released'}:
         db.execute("UPDATE gap SET blocker_code='',next_probe=NULL WHERE id=?", (gap_id,))
 
