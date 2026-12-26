@@ -244,6 +244,103 @@ def reconcile_one(db,conn,f,d,*,read_remote=False):
     return settle(db,conn,f,d,proof)
 
 
+def never_started_valid(f, packet, probe, now):
+    """Validate a read-only probe for a reservation that never submitted work.
+
+    Some legacy repair reservations were created before an AI Link request was
+    actually sent.  A session id can still exist when the request was only
+    prepared and never submitted.  A source-side read-only probe may release
+    only that reservation when every original-work flag is explicitly clear.
+    """
+    req = packet.get('req') or {}
+    if (not isinstance(probe, dict) or not isinstance(req, dict)
+            or req.get('source') not in SOURCES
+            or probe.get('ref') != req.get('ref')
+            or probe.get('started') is not False
+            or any(probe.get(key) is not False for key in (
+                'queued', 'process_running', 'lock_held', 'pending_download',
+                'pending_write', 'pending_deploy', 'pending_rollback'))):
+        return False
+    # A prepared AI Link session is acceptable only when the source confirms
+    # that the original request was never submitted.  This distinguishes an
+    # abandoned preflight from a real request that merely went quiet.
+    if (packet.get('session') or packet.get('request_id')
+            or packet.get('submission_started') is True):
+        if probe.get('preflight_only') is not True or probe.get('submission_started') is not False:
+            return False
+    if probe.get('source') not in (None, req.get('source')):
+        return False
+    checked = probe.get('checked_at')
+    if isinstance(checked, str):
+        try:
+            checked = datetime.fromisoformat(checked).timestamp()
+        except (TypeError, ValueError):
+            return False
+    if type(checked) not in (int, float) or not f['created'] <= checked <= now + 30:
+        return False
+    return True
+
+
+def settle_never_started(db, conn, f, d, probe, *, now=None):
+    """Release a verified preflight reservation without starting a collector."""
+    now = time.time() if now is None else now
+    if db.in_transaction:
+        raise RuntimeError('never-started reconciliation requires its own transaction')
+    packet = json.loads(f['receipt'])
+    if not never_started_valid(f, packet, probe, now):
+        return False
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if not snapshot(db, f):
+            return False
+        gap = db.execute('SELECT * FROM gap WHERE id=?', (f['gap_id'],)).fetchone()
+        members = task_budget.members(f['gap_id'], packet)
+        for gid in members:
+            item = db.execute("""SELECT g.source,t.deadline FROM gap g JOIN task_clock t ON t.gap_id=g.id
+                               WHERE g.id=?""", (gid,)).fetchone()
+            if (not item or item['source'] != packet['req']['source']
+                    or item['deadline'] > now
+                    or db.execute('SELECT 1 FROM dispatch WHERE gap_id=? AND id!=?', (gid, f['id'])).fetchone()):
+                record(db, f, 'mismatch', '未启动占位成员的归属或截止时间待核实', now)
+                return False
+
+    # The local SQLite transaction must be closed before queue_admission starts
+    # its own transaction.  Holding both transactions open caused the verified
+    # never-started path to fail with "cannot start a transaction within a
+    # transaction", leaving the old reservation in place forever.
+    with d.queue_admission(conn), db:
+        db.execute('BEGIN IMMEDIATE')
+        if not snapshot(db, f):
+            return False
+        gap = db.execute('SELECT * FROM gap WHERE id=?', (f['gap_id'],)).fetchone()
+        with storage.transaction(conn):
+            job = d.one(conn, f'SELECT * FROM {d.JOB_TABLE} WHERE id=%s FOR UPDATE', (f['id'],))
+            if not match(job, gap, packet, d) or not (job['state'] == 'AUTO_HELD' and job['active'] == 1):
+                record(db, f, 'mismatch', '未启动占位与任务库状态不一致', now)
+                return False
+            d.release(conn, f['id'], 'AUTO_EXPIRED', NOTE)
+            if not released(d.one(conn, f'SELECT * FROM {d.JOB_TABLE} WHERE id=%s FOR UPDATE', (f['id'],))):
+                raise RuntimeError('reservation release not confirmed')
+        archive = dict(flight=dict(f), probe=probe, never_started=True,
+                       members=sorted(members))
+        db.execute('INSERT INTO expired_receipt_archive VALUES(?,?,?,?)',
+                   (f['id'], gap['id'], json.dumps(archive, ensure_ascii=False), now))
+        if db.execute('DELETE FROM dispatch WHERE id=? AND receipt=? AND machine=?',
+                      (f['id'], f['receipt'], f['machine'])).rowcount != 1:
+            raise RuntimeError('reservation version changed')
+        for gid in members:
+            db.execute("""UPDATE gap SET state='timed_out',detail=? WHERE id=?
+                       AND state IN ('uncertain','assigned','waiting','timed_out')""",
+                       (task_budget.REASON + '。' + NOTE, gid))
+            db.execute("""UPDATE timeout_queue SET status='expired',detail=?,updated=?,next_check=?
+                     WHERE gap_id=? AND status NOT IN ('resolved','manual')""",
+                       (NOTE, now, now, gid))
+        record(db, f, 'released', '已核实原回补从未启动，释放旧占位', now,
+               dict(never_started=True, probe=probe))
+    logging.info('Released never-started reservation %s, members=%d', f['id'], len(members))
+    return True
+
+
 def after_poll(db,conn,ref,d):
     if db.in_transaction or conn is None or conn is d.DEFER_H_RELEASE:
         return

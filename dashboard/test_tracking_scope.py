@@ -173,3 +173,20 @@ class QianniuTracking(unittest.TestCase):
                 self.assertIsNone(check(right,dict(pkt,result=result|delta)))
         self.assertIsNone(check(old))
         self.assertFalse(ts.idle(pkt))
+
+
+class GuardDecisionRelevance(unittest.TestCase):
+    def test_unrelated_incomplete_receipt_does_not_block_candidate(self):
+        import tracking_scope as ts
+        old_scope = dict(job_code='pdd-daily', table='pdd_shop_live_daily_data',
+                         account_id=1, business_day='2026-12-26', ledger_id=1)
+        old = dict(ref='old', source='rpa_C', phase='execute', period_type='day',
+                   phase_contract=3, scope=old_scope)
+        peer = dict(id='old', machine='tracking:old', source='rpa_C',
+                    phase='execute', tbl=old_scope['table'], scope=old_scope['table'],
+                    receipt=json.dumps(dict(req=old)))
+        candidate = dict(source='rpa_J', phase='execute', phase_contract=3,
+                         scope=dict(job_code='mogujie-account', table='mogujie_account_detail',
+                                    account_id=82, business_day='2026-12-26', ledger_id=2))
+        decision = ts.guard_decision([(peer, json.loads(peer['receipt']))], candidate)
+        self.assertEqual(decision.kind, ts.DIFFERENT)

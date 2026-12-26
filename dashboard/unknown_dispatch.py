@@ -173,7 +173,7 @@ def record_admission_event(db, gap_id, stage, *, ref='', attempt=None, outcome='
         VALUES(?,?,?,?,?,?,?,?,?,?)''',
         (gap_id, ref or '', int(attempt), stage, outcome or '', reason_code or '',
          blocker_ref or '', evidence, next_probe, created if created is not None else time.time()))
-    if stage in {'blocked', 'scheduler_fault'}:
+    if stage in {'blocked', 'queued', 'scheduler_fault'}:
         db.execute('UPDATE gap SET blocker_code=?,next_probe=? WHERE id=?',
                    (reason_code or outcome or stage, next_probe, gap_id))
     elif stage == 'admission_attempt':
@@ -910,6 +910,14 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
             return True
         candidate=json.loads(payload)
         decision=tracking_scope.guard_decision(tracked,tracking_scope.preview(candidate))
+        if decision.kind == tracking_scope.SAME:
+            # A live original on the same source is a queue condition.  Keep
+            # the candidate visible so the admission loop can persist it as
+            # queued_behind_running and retry after that original exits.
+            target_source = candidate.get('source_type')
+            if any(peer['source'] == target_source and tracking_scope.live(packet)
+                   for peer, packet in tracked):
+                return True
         if decision.kind == tracking_scope.DIFFERENT:
             return True
         tracking_rejections.append((candidate,decision))
@@ -929,15 +937,23 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
     rows=db.execute(f"""SELECT g.*, {READY_DELIVERY} AS delivery_ready FROM eligible_gap g WHERE due<=?
         AND NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.gap_id=g.id OR
             (d.scope=lower(substr(g.tbl,instr(g.tbl,'.')+1)) AND d.machine!='tracking:'||d.id))
-        AND CASE WHEN g.source='rpa_I' THEN i_slot_available(g.payload, {READY_DELIVERY})
-                 WHEN g.source IN {h_slots.SOURCES} THEN h_slot_available(g.source,g.payload, {READY_DELIVERY})
-                 ELSE NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.machine=g.source) END
+        -- Admission is allowed to observe a busy source.  The loop below
+        -- records a durable queued_behind_running state and retries after the
+        -- current job, instead of dropping the candidate before it can be
+        -- queued.
+        AND 1
         AND ((g.state='waiting' {clause} AND NOT {UNRESOLVED_DELIVERY}
               AND (g.source!='rpa_D' OR rolling_leader(g.id)))
         OR ({AUDITABLE_GAP} AND {READY_DELIVERY}))
         AND (g.state!='waiting' OR {READY_DELIVERY} OR NOT EXISTS(
             SELECT 1 FROM executor_health e WHERE e.source=g.source AND (e.until_at IS NULL OR e.until_at>{now})))
-        {scope} AND tracking_allowed(g.payload) ORDER BY CASE WHEN NOT delivery_ready AND EXISTS(
+        {scope} AND tracking_allowed(g.payload) ORDER BY CASE
+                              WHEN g.source='rpa_I' AND i_slot_available(g.payload, {READY_DELIVERY}) THEN 0
+                              WHEN g.source IN {h_slots.SOURCES} AND h_slot_available(g.source,g.payload, {READY_DELIVERY}) THEN 0
+                              WHEN g.source NOT IN ('rpa_I',{','.join(repr(s) for s in h_slots.SOURCES)})
+                                   AND NOT EXISTS(SELECT 1 FROM dispatch d0 WHERE d0.machine=g.source) THEN 0
+                              ELSE 1 END,
+                         CASE WHEN NOT delivery_ready AND EXISTS(
                                   SELECT 1 FROM timeout_queue tq WHERE tq.gap_id=g.id AND tq.status='ready'
                                   AND tq.next_check>{now} AND tq.until_at>{now}) THEN -3
                               WHEN NOT delivery_ready AND g.attempts=0 AND EXISTS(
@@ -991,7 +1007,7 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
         if gap['source'] == I_SOURCE:
             if not can_try_i(gap['payload'],gap['delivery_ready']):
                 with db:
-                    record_admission_event(db, gap['id'], 'blocked', outcome='pending_probe',
+                    record_admission_event(db, gap['id'], 'queued', outcome='waiting',
                                            reason_code='i_slot_unavailable',
                                            evidence={'source': gap['source'], 'table': gap['tbl']},
                                            next_probe=now + COOLDOWN)
@@ -999,15 +1015,15 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
         elif gap['source'] in busy_h:
             if not can_try_h(gap['source'],gap['payload'],gap['delivery_ready']):
                 with db:
-                    record_admission_event(db, gap['id'], 'blocked', outcome='pending_probe',
+                    record_admission_event(db, gap['id'], 'queued', outcome='waiting',
                                            reason_code='h_slot_unavailable',
                                            evidence={'source': gap['source'], 'table': gap['tbl']},
                                            next_probe=now + COOLDOWN)
                 continue
         elif gap['source'] in occupied:
             with db:
-                record_admission_event(db, gap['id'], 'blocked', outcome='blocked_hard',
-                                       reason_code='source_slot_occupied',
+                record_admission_event(db, gap['id'], 'queued', outcome='waiting',
+                                       reason_code='queued_behind_running',
                                        evidence={'source': gap['source'], 'table': gap['tbl']},
                                        next_probe=now + COOLDOWN)
             continue

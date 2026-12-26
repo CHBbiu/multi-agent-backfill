@@ -76,6 +76,24 @@ class AdmissionEventTests(unittest.TestCase):
         self.assertEqual(fault['reason_code'], 'mysql_unavailable')
         self.assertEqual(self.db.execute("SELECT state FROM gap WHERE id=?", (gap['id'],)).fetchone()[0], 'waiting')
 
+    def test_queued_behind_running_is_durable_and_retried(self):
+        gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
+        with self.db:
+            dispatch.record_admission_event(
+                self.db, gap['id'], 'queued', outcome='waiting',
+                reason_code='queued_behind_running',
+                evidence={'source': 'rpa_C', 'table': 'table_a'}, next_probe=60)
+        event = self.db.execute(
+            "SELECT * FROM admission_event WHERE gap_id=? AND stage='queued'", (gap['id'],)
+        ).fetchone()
+        self.assertEqual(event['reason_code'], 'queued_behind_running')
+        current = self.db.execute(
+            'SELECT state,blocker_code,next_probe FROM gap WHERE id=?', (gap['id'],)
+        ).fetchone()
+        self.assertEqual(current['state'], 'waiting')
+        self.assertEqual(current['blocker_code'], 'queued_behind_running')
+        self.assertEqual(current['next_probe'], 60)
+
 
 if __name__ == '__main__':
     unittest.main()

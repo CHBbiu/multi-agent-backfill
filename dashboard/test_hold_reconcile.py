@@ -126,3 +126,42 @@ class Holds(unittest.TestCase):
             self.db.execute("INSERT INTO history VALUES('x')")
         self.assertFalse(self.settle())
         self.d.release.assert_not_called()
+
+    def test_verified_never_started_preflight_releases_only_old_reservation(self):
+        packet = json.loads(self.f['receipt'])
+        packet.pop('session', None)
+        packet.pop('request_id', None)
+        packet.pop('receiver', None)
+        packet.pop('submission_started', None)
+        packet['result'] = {'status': 'blocked', 'started': False,
+                            'production_unchanged': True}
+        with self.db:
+            self.db.execute('UPDATE dispatch SET receipt=?', (json.dumps(packet),))
+        self.f = self.db.execute('SELECT * FROM dispatch').fetchone()
+        probe = {
+            'ref': 'x', 'source': 'rpa_C', 'started': False, 'queued': False,
+            'process_running': False, 'lock_held': False, 'pending_download': False,
+            'pending_write': False, 'pending_deploy': False, 'pending_rollback': False,
+            'checked_at': 5800,
+        }
+        self.assertTrue(h.settle_never_started(self.db, self.conn, self.f, self.d, probe, now=6000))
+        self.assertEqual('released', self.db.execute('SELECT stage FROM hold_reconcile').fetchone()[0])
+        self.assertEqual('timed_out', self.db.execute('SELECT state FROM gap').fetchone()[0])
+        self.d.release.assert_called_once()
+
+    def test_never_started_requires_every_quiet_flag(self):
+        packet = json.loads(self.f['receipt'])
+        packet.pop('session', None)
+        packet.pop('request_id', None)
+        packet.pop('receiver', None)
+        packet.pop('submission_started', None)
+        with self.db:
+            self.db.execute('UPDATE dispatch SET receipt=?', (json.dumps(packet),))
+        self.f = self.db.execute('SELECT * FROM dispatch').fetchone()
+        probe = {'ref': 'x', 'source': 'rpa_C', 'started': False,
+                 'queued': False, 'process_running': False, 'lock_held': False,
+                 'pending_download': False, 'pending_write': None,
+                 'pending_deploy': False, 'pending_rollback': False,
+                 'checked_at': 5800}
+        self.assertFalse(h.settle_never_started(self.db, self.conn, self.f, self.d, probe, now=6000))
+        self.d.release.assert_not_called()
