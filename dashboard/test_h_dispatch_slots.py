@@ -85,3 +85,23 @@ class HSlots(unittest.TestCase):
             self.db.execute("UPDATE dispatch SET receipt=?",(json.dumps(receipt),))
         self.add(3,'heat-wave-engine-tcp-daily')
         self.assertEqual(len(self.enqueue()),1)
+
+    def test_read_only_delivery_audit_leaves_second_collector_lane(self):
+        audit_req = dict(ref='audit-ref', phase='delivery_audit', phase_contract=3,
+                         source='rpa_H', h_parallel=True,
+                         h_owner={'read_only': True}, period_type='day',
+                         scope=dict(ledger_id=90, job_code='xhs-qianfan-account-flow',
+                                    table='xhs_qianfan_account_flow_detail',
+                                    business_day='2026-12-12', account_id=90,
+                                    account_name='Shop 90'))
+        with self.db:
+            self.db.execute("""INSERT INTO dispatch
+                VALUES('audit-ref',90,'rpa_H','xhs_qianfan_account_flow_detail',
+                       'delivery_audit',?,?)""", (json.dumps(dict(req=audit_req)), self.now))
+            self.db.execute("""INSERT INTO gap
+                (id,ledger,identity,source,tbl,period,payload,observed,due,state)
+                VALUES(90,900,'[\"rpa_H\",\"xhs-qianfan-account-flow\",\"xhs_qianfan_account_flow_detail\",\"day\",\"2026-12-12\",90,\"Shop 90\"]',
+                       'rpa_H','xhs_qianfan_account_flow_detail','2026-12-12','{}',0,0,'waiting')""")
+        self.add(1,'vipshop-marketing-finance')
+        flights = self.enqueue()
+        self.assertEqual(flights.get('rpa_H#2'), self.rows[1]['table_name'])

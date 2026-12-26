@@ -273,6 +273,17 @@ def reservations(db, source=SOURCE):
         WHERE (g.source=? OR d.machine IN ({marks})) AND d.machine!='tracking:'||d.id""",(source,*slots)).fetchall()
 
 
+def _read_only_audit(peer):
+    """A delivery audit only reads the old result and does not use a collector lane."""
+    if peer['phase'] != 'delivery_audit':
+        return False
+    try:
+        req = json.loads(peer['receipt']).get('req') or {}
+    except (TypeError, ValueError):
+        return False
+    return req.get('h_owner') == {'read_only': True}
+
+
 def family(req):
     if req.get('source') in cg_slots.SOURCES:
         return cg_slots.family(req)
@@ -349,6 +360,12 @@ def available(busy, payload, audit, pilot, source=SOURCE, *, rolling=False):
         return True
     if len(busy) >= len(machine_slots(source)) or pilot:
         return False
+    # A read-only delivery audit still keeps its AI Link seat, but it does not
+    # consume a production collector lane.  Ignore it for compatibility checks
+    # so an independent execute job can use the other source slot.
+    blocking = tuple(peer for peer in busy if not _read_only_audit(peer))
+    if not blocking:
+        return True
     row = json.loads(payload)
     probe = dict(source=source,phase_contract=3,h_owner={'read_only':True} if audit and source=='rpa_D' else True,h_parallel=True,
                  phase='delivery_audit' if audit else 'execute',period_type=row.get('period_type'),
@@ -359,7 +376,7 @@ def available(busy, payload, audit, pilot, source=SOURCE, *, rolling=False):
         if rolling:
             probe['shopee_batch']=True
         mark_d_mode(probe)
-    return compatible_peers(busy,probe) is not None
+    return compatible_peers(blocking,probe) is not None
 
 
 def choose(db, req):
@@ -382,7 +399,8 @@ def choose(db, req):
         return None
     if family(req):
         req['h_parallel'] = True
-    if compatible_peers(busy, req) is None:
+    blocking = tuple(peer for peer in busy if not _read_only_audit(peer))
+    if compatible_peers(blocking, req) is None:
         return None
     occupied = {peer['machine'] for peer in busy}
     slots = machine_slots(source)
