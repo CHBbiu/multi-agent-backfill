@@ -37,6 +37,10 @@ class AdmissionEventTests(unittest.TestCase):
                                  (gap['id'],)).fetchone()
         self.assertEqual(blocked['outcome'], 'blocked')
         self.assertEqual(blocked['next_probe'] is not None, True)
+        current = self.db.execute('SELECT blocker_code,next_probe FROM gap WHERE id=?',
+                                  (gap['id'],)).fetchone()
+        self.assertEqual(current['blocker_code'], 'blocked')
+        self.assertIsNotNone(current['next_probe'])
         with self.db:
             dispatch.change(self.db, gap, 'closed', '已完成核验')
         terminal = self.db.execute("SELECT * FROM admission_event WHERE gap_id=? AND stage='terminal'",

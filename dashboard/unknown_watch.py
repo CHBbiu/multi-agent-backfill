@@ -140,6 +140,15 @@ def open_state(path):
         CREATE TABLE IF NOT EXISTS indexed_report (
             ledger INTEGER PRIMARY KEY, reported_at TEXT NOT NULL);
     """)
+    # Keep the current blocker visible on the gap row. The immutable event
+    # history remains the audit source, while these fields make the next probe
+    # and current reason cheap to query from the dispatcher UI.
+    gap_columns = {row[1] for row in db.execute('PRAGMA table_info(gap)')}
+    for name, definition in (
+            ('blocker_code', "TEXT NOT NULL DEFAULT ''"),
+            ('next_probe', 'REAL')):
+        if name not in gap_columns:
+            db.execute(f'ALTER TABLE gap ADD COLUMN {name} {definition}')
     # Migrate the shared view so already-running dispatchers also honor pauses.
     view = db.execute("SELECT sql FROM sqlite_master WHERE type='view' AND name='eligible_gap'").fetchone()[0]
     # K's noon attribution can report UNKNOWN without authorizing another export.
