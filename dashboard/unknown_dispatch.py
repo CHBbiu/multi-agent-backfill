@@ -916,11 +916,11 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
         candidate=json.loads(payload)
         decision=tracking_scope.guard_decision(tracked,tracking_scope.preview(candidate))
         if decision.kind in {tracking_scope.SAME, tracking_scope.UNKNOWN}:
-            # A live original on the same source is a queue condition.  Keep
-            # the candidate visible so the admission loop can persist it as
-            # queued_behind_running and retry after that original exits.
+            # Any unresolved hold on the same source is a queue condition. Keep
+            # the candidate visible so the admission loop can persist it and
+            # retry after the old request receives an exit proof.
             target_source = candidate.get('source_type')
-            if any(peer['source'] == target_source and tracking_scope.live(packet)
+            if any(peer['source'] == target_source
                    for peer, packet in tracked):
                 return True
         if decision.kind == tracking_scope.DIFFERENT:
@@ -1282,16 +1282,20 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
                 continue
             req['resource_fingerprint'] = tracking_scope.resource_fingerprint(req, machine=slot)
             if not tracking_scope.reserve(db,req):
-                live_same_source = [peer['id'] for peer, packet in tracked
-                                    if peer['source'] == req['source']
-                                    and tracking_scope.live(packet)]
-                if live_same_source:
+                same_source_holds = [
+                    (peer['id'], tracking_scope.live(packet))
+                    for peer, packet in tracked if peer['source'] == req['source']]
+                if same_source_holds:
+                    live_same_source = [ref for ref, live in same_source_holds if live]
+                    reason_code = ('queued_behind_running' if live_same_source
+                                   else 'queued_behind_unresolved_hold')
                     with db:
                         record_admission_event(
                             db, gap['id'], 'queued', outcome='waiting',
-                            reason_code='queued_behind_running',
-                            blocker_ref=live_same_source[0],
+                            reason_code=reason_code,
+                            blocker_ref=(live_same_source or [same_source_holds[0][0]])[0],
                             evidence={'source': req['source'], 'table': scope,
+                                      'hold_refs': [ref for ref, _ in same_source_holds],
                                       'running_refs': live_same_source},
                             next_probe=now + COOLDOWN)
                 continue
