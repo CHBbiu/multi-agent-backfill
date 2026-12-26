@@ -988,6 +988,7 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
                 if blocked:
                     record_admission_event(
                         db, blocked['id'], 'blocked',
+                        ref=decision.blocker_ref or '',
                         outcome='blocked_hard' if decision.kind == tracking_scope.SAME else 'pending_probe',
                         reason_code=decision.reason_code,
                         blocker_ref=decision.blocker_ref or 'tracking_scope',
@@ -1291,7 +1292,9 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
                                    else 'queued_behind_unresolved_hold')
                     with db:
                         record_admission_event(
-                            db, gap['id'], 'queued', outcome='waiting',
+                            db, gap['id'], 'queued',
+                            ref=(live_same_source or [same_source_holds[0][0]])[0],
+                            outcome='waiting',
                             reason_code=reason_code,
                             blocker_ref=(live_same_source or [same_source_holds[0][0]])[0],
                             evidence={'source': req['source'], 'table': scope,
