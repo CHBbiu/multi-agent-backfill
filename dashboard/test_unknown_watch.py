@@ -15,6 +15,36 @@ from unknown_agent import instruction, local_root
 from unknown_watch import BEIJING, COOLDOWN, GRACE, identity, observe, open_state, poll_indexed
 
 
+class MoxueLiveRouting(unittest.TestCase):
+    def test_only_moxue_live_is_removed_even_from_old_queue(self):
+        from report_audit import allowed
+        row = dict(source_type='rpa_C', job_code='pdd_daily.48fa3a6f9d150d1c6eb4',
+                   account_name='拼多多墨雪官方旗舰店 [pdd_moxue_official]',
+                   table_name='pdd_shop_live_daily_data', state='UNKNOWN',
+                   reported_at='2026-12-23 08:44:27', period_type='day', period='2026-12-22', account_id=None)
+        with closing(open_state(':memory:')) as db:
+            for i,(updates,excluded) in enumerate([
+                    ({},True), (dict(account_name=None),True),
+                    (dict(table_name='d_root_project_new_brand_db.pdd_shop_live_daily_data'),True),
+                    (dict(account_name='墨雪官方旗舰店'),True),
+                    (dict(account_name='pdd_moxue_official'),True),
+                    (dict(account_name='店 [pdd_moxue_official2]'),False),
+                    (dict(account_name='其他店 [pdd_other]'),False),
+                    (dict(table_name='pdd_shop_video_daily_data'),False),
+                    (dict(table_name='pdd_shop_transaction_daily_data'),False),
+                    (dict(source_type='rpa_G'),False)],1):
+                r = dict(row, id=i, **updates)
+                self.assertEqual(collection_excluded(r),excluded)
+                self.assertEqual(allowed(r),not excluded)
+                db.execute("""INSERT INTO gap(ledger,identity,source,tbl,period,payload,observed,due,state)
+                              VALUES(?,?,?,?,?,?,0,0,'waiting')""",
+                           (i,identity(r),r['source_type'],r['table_name'],r['period'],json.dumps(r)))
+                self.assertEqual(bool(db.execute('SELECT 1 FROM eligible_gap WHERE ledger=?',(i,)).fetchone()),not excluded)
+                if excluded:
+                    observe(db,r,0)
+                    self.assertEqual(db.execute('SELECT state FROM gap WHERE ledger=?',(i,)).fetchone()[0],'waiting')
+
+
 class TaobaoAffiliateRouting(unittest.TestCase):
     def test_retired_shops_are_scoped_to_h_affiliate_only(self):
         from report_audit import allowed
@@ -59,9 +89,6 @@ class UnknownLifecycle(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        review = patch.object(dispatch, 'review_failed_case', return_value={'status': 'miss', 'cases': []})
-        review.start()
-        self.addCleanup(review.stop)
         self.path=Path(self.temp.name)/'state.sqlite3'
         self.db=open_state(self.path)
         self.addCleanup(self.db.close)
@@ -287,7 +314,7 @@ class UnknownLifecycle(unittest.TestCase):
               patch.object(dispatch, 'held', return_value=True),
               patch.object(dispatch, 'plan_ok', return_value=True),
               patch.object(dispatch, 'release') as release,
-              patch.object(dispatch, 'lookup', return_value={'status': 'miss', 'cases': []}),
+              patch('solution_memory.lookup', return_value={'status': 'miss', 'cases': []}),
               patch.object(dispatch, 'local_poll', side_effect=poll) as local,
               patch.object(dispatch.time, 'time', return_value=now) as clock):
             self.db.execute('INSERT INTO history VALUES(?,?,?,?,?)',
@@ -326,7 +353,7 @@ class UnknownLifecycle(unittest.TestCase):
               patch.object(dispatch, 'held', return_value=True),
               patch.object(dispatch, 'plan_ok', return_value=True),
               patch.object(dispatch, 'release') as release,
-              patch.object(dispatch, 'lookup', return_value={'status': 'miss', 'cases': []}),
+              patch('solution_memory.lookup', return_value={'status': 'miss', 'cases': []}),
               patch.object(dispatch, 'local_poll', side_effect=[overdue, audit, audit]),
               patch.object(dispatch, 'local_runner_stopped', side_effect=[False, True]),
               patch.object(dispatch.time, 'time', return_value=self.start + GRACE) as clock):
@@ -350,7 +377,7 @@ class UnknownLifecycle(unittest.TestCase):
               patch.object(dispatch, 'held', return_value=True),
               patch.object(dispatch, 'plan_ok', return_value=True),
               patch.object(dispatch, 'release') as release,
-              patch.object(dispatch, 'lookup', return_value={'status': 'miss', 'cases': []}),
+              patch('solution_memory.lookup', return_value={'status': 'miss', 'cases': []}),
               patch.object(dispatch, 'local_poll', return_value=overdue) as local,
               patch.object(dispatch, 'local_runner_stopped', return_value=True),
               patch.object(agent, 'RUNTIME', self.path.parent),
@@ -389,22 +416,21 @@ class UnknownLifecycle(unittest.TestCase):
         self.assertEqual(self.gap()['attempts'],0)
         self.assertEqual(self.gap()['due'],now+7200)
 
-    def test_lookup_precedes_first_source_call_and_is_durable(self):
+    def test_no_lookup_for_initial_ordinary_source_call(self):
         with patch.object(dispatch,'latest',return_value=self.row), \
                 patch.object(dispatch,'held',return_value=True), \
                 patch.object(dispatch.time,'time',return_value=self.start+GRACE), \
-                patch.object(dispatch,'lookup',return_value={'status':'hit','cases':[{'case_id':'found'}]}) as lookup, \
+                patch('solution_memory.lookup') as lookup, \
                 patch.object(dispatch,'local_poll',return_value=None) as local:
             dispatch.enqueue_due(self.db,None)
             flight=self.db.execute('SELECT * FROM dispatch').fetchone()
             dispatch.run_flight(self.db,None,flight)
             dispatch.run_flight(self.db,None,self.db.execute('SELECT * FROM dispatch').fetchone())
-        lookup.assert_called_once()
-        self.assertEqual(local.call_args.args[0]['shared_solutions'],[{'case_id':'found'}])
-        self.assertEqual(json.loads(self.db.execute('SELECT receipt FROM dispatch').fetchone()[0])
-                         ['req']['shared_solution_lookup'],'hit')
+        lookup.assert_not_called()
+        self.assertNotIn('shared_solutions',local.call_args.args[0])
+        self.assertNotIn('shared_solution_lookup',json.loads(self.db.execute('SELECT receipt FROM dispatch').fetchone()[0])['req'])
 
-    def test_case_is_queued_only_after_fresh_ledger_and_original_table_match(self):
+    def test_successful_ordinary_replay_does_not_publish_a_repair(self):
         ref='a'*32
         req=dispatch.request(self.row,'execute',ref,{'plan':{'entry':'原调度入口','locking':'业务互斥'}})
         req.update(baseline_reported=str(self.row['reported_at']),shared_solution_lookup='miss')
@@ -419,11 +445,10 @@ class UnknownLifecycle(unittest.TestCase):
         with patch.object(dispatch,'latest',return_value=success),patch.object(dispatch,'release'), \
                 patch.object(dispatch,'verify',return_value=True):
             dispatch.complete(self.db,None,{'id':ref},self.gap(),req,result)
-        stored=self.db.execute('SELECT * FROM solution_outbox').fetchone()
-        self.assertEqual((self.gap()['state'],stored['ref'],stored['published']),('closed',ref,None))
-        self.assertIn('行数 5',json.loads(stored['payload'])['content'])
+        self.assertEqual(self.gap()['state'],'closed')
+        self.assertIsNone(self.db.execute('SELECT 1 FROM solution_outbox').fetchone())
 
-    def test_confirmed_execution_failure_refreshes_shared_cases_once(self):
+    def test_confirmed_execution_failure_does_not_request_an_extra_review(self):
         ref = '7' * 32
         req = dispatch.request(self.row, 'execute', ref, {'plan': {'entry': 'native'}})
         result = {'status': 'failed', 'started': True, 'terminal': True, 'run_id': ref}
@@ -431,14 +456,13 @@ class UnknownLifecycle(unittest.TestCase):
             self.db.execute('INSERT INTO dispatch VALUES(?,?,?,?,?,?,?)',
                             (ref, self.gap()['id'], 'api', 'table_a', 'execute',
                              json.dumps({'req': req, 'result': result}), self.start))
-        cases = {'status': 'hit', 'cases': [{'case_id': 'verified'}]}
-        with patch.object(dispatch, 'review_failed_case', return_value=cases) as review, \
+        with patch('solution_memory.lookup') as review, \
                 patch.object(dispatch, 'complete') as complete:
             for _ in range(2):
                 flight = self.db.execute('SELECT * FROM dispatch').fetchone()
                 dispatch.run_flight(self.db, None, flight)
-        review.assert_called_once_with('api', 'table_a', 'missing', ref, scope=req['scope'])
-        self.assertEqual(complete.call_args.args[4]['failure_case_review']['case_ids'], ['verified'])
+        review.assert_not_called()
+        self.assertNotIn('failure_case_review',complete.call_args.args[4])
 
     def test_indexed_monitor_claims_new_reports_and_keeps_prior_backlog_out(self):
         now=datetime(2026,12,8,23,57)

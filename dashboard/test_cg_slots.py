@@ -140,7 +140,7 @@ class CGSlots(unittest.TestCase):
             with (patch.object(d.time, 'time', return_value=self.now),
                   patch.object(d, 'latest', side_effect=lambda _,g:self.rows[g['ledger']]),
                   patch.object(d, 'held', return_value=True) as held,
-                  patch.object(d, 'lookup', return_value=dict(status='ok', cases=[])),
+                  patch('solution_memory.lookup', return_value=dict(status='ok', cases=[])),
                   patch.object(d, 'plan_ok', return_value=True),
                   patch.object(d, 'poll_remote_until', return_value=None) as poll):
                 for pos, flight in enumerate(flights):

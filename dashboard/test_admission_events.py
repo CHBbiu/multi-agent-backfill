@@ -1,0 +1,67 @@
+import json
+import unittest
+from contextlib import closing
+
+import unknown_dispatch as dispatch
+from unknown_watch import open_state
+
+
+class AdmissionEventTests(unittest.TestCase):
+    def setUp(self):
+        self.db = open_state(':memory:')
+        self.addCleanup(self.db.close)
+        with self.db:
+            self.db.execute("""INSERT INTO gap
+                (ledger,identity,source,tbl,period,payload,observed,due,state)
+                VALUES(?,?,?,?,?,?,0,0,'waiting')""",
+                (101, 'identity', 'rpa_C', 'table_a', '2026-12-26',
+                 json.dumps({'id': 101, 'source_type': 'rpa_C'})))
+
+    def test_event_table_is_created_and_writes_are_idempotent(self):
+        gap_id = self.db.execute('SELECT id FROM gap WHERE ledger=101').fetchone()[0]
+        with self.db:
+            dispatch.record_admission_event(self.db, gap_id, 'admission_attempt',
+                                            evidence={'source': 'rpa_C'})
+            dispatch.record_admission_event(self.db, gap_id, 'admission_attempt',
+                                            evidence={'source': 'rpa_C'})
+        rows = self.db.execute('SELECT stage,evidence FROM admission_event WHERE gap_id=?',
+                               (gap_id,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['stage'], 'admission_attempt')
+
+    def test_change_persists_block_and_terminal_events(self):
+        gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
+        with self.db:
+            dispatch.change(self.db, gap, 'blocked', '同一浏览器档案被占用', 60)
+        blocked = self.db.execute("SELECT * FROM admission_event WHERE gap_id=? AND stage='blocked'",
+                                 (gap['id'],)).fetchone()
+        self.assertEqual(blocked['outcome'], 'blocked')
+        self.assertEqual(blocked['next_probe'] is not None, True)
+        with self.db:
+            dispatch.change(self.db, gap, 'closed', '已完成核验')
+        terminal = self.db.execute("SELECT * FROM admission_event WHERE gap_id=? AND stage='terminal'",
+                                  (gap['id'],)).fetchone()
+        self.assertEqual(terminal['outcome'], 'closed')
+
+    def test_receipt_fields_create_start_and_no_start_events(self):
+        gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
+        with self.db:
+            dispatch.record_receipt_events(self.db, gap, 'ref-101', {
+                'submission_started': True,
+                'request_id': 'request-101',
+                'result': {'started': True, 'run_id': 'run-101', 'source_type': 'rpa_C'},
+            })
+        stages = {row['stage'] for row in self.db.execute(
+            'SELECT stage FROM admission_event WHERE gap_id=?', (gap['id'],))}
+        self.assertTrue({'delivery_sent', 'accepted', 'started'} <= stages)
+        with self.db:
+            dispatch.record_receipt_events(self.db, gap, 'ref-102', {
+                'result': {'started': False, 'reason_code': 'scheduled_task_running'},
+            })
+        no_start = self.db.execute("SELECT * FROM admission_event WHERE gap_id=? AND stage='no_start'",
+                                  (gap['id'],)).fetchone()
+        self.assertEqual(no_start['reason_code'], 'scheduled_task_running')
+
+
+if __name__ == '__main__':
+    unittest.main()

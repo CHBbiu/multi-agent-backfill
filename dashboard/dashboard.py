@@ -15,7 +15,7 @@ from typing import Literal
 
 import pymysql
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -154,6 +154,57 @@ def action_for(row, status, worker):
         reason = G_SHOP_UNCONFIRMED if route == PDD_CASH and worker['stage'] == 'PRECHECK' else '来源电脑接单程序未就绪'
         return {'enabled': False, 'reason': reason}
     return {'enabled': True, 'reason': None}
+
+
+class RepairMetrics(BaseModel):
+    lookups: int
+    adopted: int
+    success: int
+    recurrences: int
+
+
+class RepairCase(RepairMetrics):
+    case_id: str
+    title: str
+    source: str
+    table: str
+    cause: str
+    steps: list[str]
+    status: str
+    level: str
+    cross: int
+    last_verified: str | None
+    advice: str
+    time: float | None = None
+    failed: int | None = None
+    scheduled: int | None = None
+    published: bool | None = None
+    applicability: str = ''
+    verification: str = ''
+
+
+class RepairChanges(RepairMetrics):
+    added: int
+    optimized: int
+
+
+class RepairDay(RepairChanges):
+    day: str
+
+
+class RepairSummary(RepairChanges):
+    total: int
+    pending_publish: int
+    skipped: int
+
+
+class RepairReport(BaseModel):
+    generated_at: str
+    day: str
+    summary: RepairSummary
+    cases: list[RepairCase]
+    daily: list[RepairDay]
+    notes: list[str]
 
 
 class CreateBackfill(BaseModel):
@@ -347,6 +398,18 @@ def create_app(db_env, db_key='TASK_DB_URL', port=8765):
     @app.get('/')
     def index():
         return FileResponse(APP_DIR / 'web' / 'index.html', headers={'Cache-Control': 'no-store'})
+
+    @app.get('/api/repair-memory')
+    def repair_memory(response: Response):
+        # Serve only the public report fields, never raw receipts or dispatch history.
+        path = APP_DIR / 'runtime' / 'repair-memory' / 'report.json'
+        response.headers['Cache-Control'] = 'no-store'
+        try:
+            return RepairReport(**json.loads(path.read_text(encoding='utf-8-sig')))
+        except FileNotFoundError:
+            raise HTTPException(404, '还没有生成复盘报告。首次复盘完成后可在这里查看。') from None
+        except (OSError, ValueError, TypeError):
+            raise HTTPException(503, '暂时无法读取复盘报告，请稍后刷新。') from None
 
     @app.get('/api/status')
     def status(kind: Literal['day', 'month'] = 'day', period: str | None = None, refresh: bool = False):

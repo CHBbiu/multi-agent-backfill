@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import shopee_batch
-from h_dispatch_slots import D_GROUPS, D_US_SELLER, D_VN_SELLER, d_candidate
+from h_dispatch_slots import D_CHAT, D_GROUPS, D_US_SELLER, D_VN_SELLER, d_candidate
 
 
 def spec(record):
@@ -94,7 +94,9 @@ def plan(plans,job,chunk,rule,now,indexed):
     if any(g['state']!='waiting' or g['due']>now or (indexed and not g['indexed_id']) for g in group):
         return
     lead = max(group,key=lambda g:(g['attempts'],bool(json.loads(g['evidence'] or '{}').get('confirmed_defect'))))
-    exclusive = not d_candidate(json.loads(lead['payload']),json.loads(lead['evidence'] or '{}'))
+    # Chat's background entry only accepts a single business date. Never split
+    # an eligible range into several launches to make it fit that entry.
+    exclusive = job == D_CHAT or not d_candidate(json.loads(lead['payload']),json.loads(lead['evidence'] or '{}'))
     plans[lead['id']] = dict(start=group[0]['period'],end=group[-1]['period'],route=job,
                              rolling=bool(rule.get('rolling')),
                              entry=rule['entry'],exclusive=exclusive,

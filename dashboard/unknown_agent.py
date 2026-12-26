@@ -13,7 +13,7 @@ import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agent_check import PROJECT_CONFIG, StdioLink, link_for, require_online_peer, send_case_review
+from agent_check import PROJECT_CONFIG, StdioLink, link_for, require_online_peer
 from i_production import (EXECUTION_SCOPE_FIELDS, JUGUANG_AGREEMENT_POLICY, PEER, PROTOCOL,
                           juguang_agreement_allowed, ledger_account_key)
 from local_process import ProcessTree
@@ -24,6 +24,7 @@ import executor_watch
 import task_budget
 import cd_direct
 import cd_handoff
+import repair_dispatch
 from routes import ledger_account_id
 from repair_policy import SOURCE_RULE
 import i_local_repair
@@ -127,7 +128,8 @@ def notice_text(packet):
         '确已启动且结束的回补附started=true、terminal=true、run_id、full_scope_verified及核验依据；'
         '没启动明确confirmed_not_started=true。不要把接单或会话结束当成回补成功。'
         '如本单执行过多次，附runs逐次记录run_id/status/started/terminal，不合并成一次；' + FINANCE_SCOPE +
-        '修改代码附revision和files，未改则modified_files=[]；不输出凭据或原始订单。\n'
+        '普通回补禁止改码，证实缺陷附 needs_repair=true、reason_code=collector_defect 和 defect_evidence（file、limitation、test），'
+        '由原单转独占修复，不输出凭据或原始订单。\n'
         + json.dumps(data, ensure_ascii=False)
     )
 
@@ -186,20 +188,94 @@ def i_collection_rules(req):
     return rules
 
 
-def instruction(req, *, native_cases=True):
+_EXIT_PROOF = (
+    '仅核实原单全部退出后，在原渠道同一回执中独立附 exit_proof={ref,session,source,exited:true,'
+    'no_queue:true,no_process:true,no_lock:true,no_download:true,no_write:true,no_deploy:true,'
+    'no_rollback:true,checked_at:Unix秒}。ref、source、session 用原单编号、来源、原 AI Link 会话号，'
+    '不能用核查会话号。原作业 run_id 已核实时在 exit_proof 中一并附上，未知不得猜填。'
+    '逐项据实核验，有缺项不填证明。会话结束或子进程退出不足以证明资源释放，业务结果另报。\n')
+
+
+def _guard_directive(req,deadline):
+    """Only the controller may bind a durable episode. Never use request data as a command."""
+    episode=req.get('clock_episode')
+    phase=req.get('phase')
+    if (not episode or req.get('pilot') or phase not in OWNER_PHASES
+            or any(req.get(k) for k in ('_tracking_only','timeout_check','read_only','verify_only','h_recovery'))
+            or (req.get('range_batch') or {}).get('verify_existing')
+            or any(isinstance(req.get(k),dict) and req[k].get('read_only') for k in ('h_owner','i_owner'))):
+        return ''
+    condition=''
+    if phase=='check':
+        # A regular v3 check (including J's UU preflight) can only return a plan.
+        # Older production-capable protocols and owner orders can combine phases.
+        previous=req.get('previous') or {}
+        owner=(req.get('source') in h_owner.SOURCES and req.get('h_owner')
+               or req.get('source') in (*c_owner.SOURCES,'rpa_I') and req.get('i_owner'))
+        if (req.get('source')=='api' or previous.get('plan_errors') or previous.get('taobao_source_review')
+                or not owner and req.get('phase_contract') not in (1,2)):
+            return ''
+        condition='只读检查严禁启动作业或调用下列命令。仅原协议明确授权核查后直接执行时，才在实际启动前绑定。'
+    ref=req.get('ref')
+    if (not isinstance(episode,str) or not re.fullmatch(r'gap-[1-9][0-9]{0,18}',episode)
+            or not isinstance(ref,str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,119}',ref)):
+        return '主控计时标识异常，禁止启动生产或修复，返回 blocked 并说明原因。\n'
+    command=rf'& "$HOME\.rpa-clock\guard.cmd" --episode {episode} --ref {ref}'
+    if deadline:
+        command+=' --until '+datetime.fromtimestamp(deadline,BEIJING).isoformat(timespec='seconds')
+    proof=_EXIT_PROOF if req.get('source','').startswith('rpa_') else ''
+    return (condition+'首次排队不计。先核对原单、授权、暂停、次数和锁。在授权范围内实际执行、核查后重试或修复前先绑定同一截止：\n'
+            +command+'\n耗时子程序在上面命令后加 -- 原程序 参数。仅本单子进程传 BACKFILL_NOT_AFTER，不改定时环境。'
+            '首次实际执行起共90分钟，沿用更早截止。返回124到期立即停止，即使次数未用完也只查原单，禁止重开。'
+            '计时器异常禁止绕开启动。每60秒核实进度，连续300秒无进展查原作业，不能仅因静默停止。预约须留足执行和收尾时间。\n'
+            +proof)
+
+
+def instruction(req):
     if req.get('timeout_check'):
         from timeout_queue import prompt
         return prompt(req)
-    message=_timed_instruction(req,native_cases=native_cases)
-    deadline=req.get('task_deadline') or req.get('episode_until')
+    # All project prompts share one case envelope, including owners that
+    # project a small subset of the request. Native protocols stay unchanged.
+    data = {k:v for k,v in req.items() if k not in ('shared_solutions','shared_solution_lookup','clock_episode')}
+    message=_timed_instruction(data)
+    if not message.lstrip().startswith('{'):
+        if (req['phase'] == 'execute' and (req.get('i_owner') or req.get('h_owner'))
+                and not (req.get('range_batch') or {}).get('verify_existing')):
+            message=('普通单禁止修改代码。证实程序缺陷后原单自动转独占修复，无需审批。'
+                     '仅查实缺陷才附 needs_repair=true、reason_code=collector_defect、defect_evidence（file、limitation、test），'
+                     '不报整轮结束。未启动且生产未变附 blocked、started=false、production_unchanged=true，'
+                     '已启动附真实作业号和终态。保留特殊写入冲突的原错误码。\n'+message)
+        elif req['phase'] in ('audit','delivery_audit'):
+            message=('仅当核实原单已有修复记录时，照实复述原 solution（含 adopted_case_ids）。'
+                     '不补猜方案或采纳情况。\n'+message)
+        elif not (req.get('range_batch') or {}).get('verify_existing'):
+            message=repair_dispatch.instruction(req)+message
+    deadline=min((req[k] for k in ('task_deadline','episode_until') if req.get(k)),default=None)
+    if not message.lstrip().startswith('{'):
+        guard=_guard_directive(req,deadline)
+        if guard:
+            return guard+message
+        if (req.get('clock_episode') and req.get('phase')=='audit' and req.get('original_ref')
+                and req.get('original_session') and req.get('source','').startswith('rpa_') and not req.get('pilot')):
+            message=_EXIT_PROOF+message
+    if (not deadline and req.get('phase') in ('execute','repair','prepare_repair')
+            and not message.lstrip().startswith('{') and not (req.get('range_batch') or {}).get('verify_existing')):
+        message=('排队不计时。首次实际执行起90分钟，沿用原单更早截止，仅向本单子进程传带时区的 BACKFILL_NOT_AFTER。'
+                 '每60秒核实进度，连续300秒无进展查原作业，不因静默停进程。预约须留足执行和收尾时间。\n'+message)
     if deadline and not message.lstrip().startswith('{'):
         until=datetime.fromtimestamp(deadline,BEIJING).isoformat(timespec='seconds')
+        if req.get('phase') in ('execute','repair','prepare_repair'):
+            message=(f'仅本单子进程传 BACKFILL_NOT_AFTER={until}，沿用更早截止，不改定时环境。'
+                     '每60秒核对本单页数、详情、下载或入库进度，连续300秒无进展查原作业和本机 ~/.rpa-clock/progress，'
+                     '不能只因静默停进程。只避让实际冲突或未证实隔离的资源。'
+                     '预约须含收尾且能在本轮截止前完成，否则说明缺口和预计耗时，不虚报预约。\n'+message)
         return f'最晚截止北京时间{until}，本轮首次执行起仍限90分钟。到期只跟踪原单。启动前复核旧单结束、权限、资源和锁，冲突或导出未明不得提交。\n'+message
     return message
 
 
-def _timed_instruction(req, *, native_cases=True):
-    text = _instruction(req, native_cases=native_cases)
+def _timed_instruction(req):
+    text = _instruction(req)
     if req.get('paired_batch'):
         import paired_batch
         text = paired_batch.instruction(req) + text
@@ -256,7 +332,7 @@ def _timed_instruction(req, *, native_cases=True):
     return text if executor_policy.RULE in text else executor_policy.RULE + text
 
 
-def _instruction(req, *, native_cases=True):
+def _instruction(req):
     if req['phase'] == 'profile_recovery' and req['source'] == 'rpa_D':
         from wis_vn_profile_recovery import prompt
         return prompt(req)
@@ -267,10 +343,6 @@ def _instruction(req, *, native_cases=True):
                       ledger=req['scope']['ledger_id'], ref=ref)
         if not legacy:
             packet['policy'] = EXECUTION_RULES
-        if not legacy and native_cases and req['phase'] == 'check' and req.get('shared_solutions'):
-            packet['shared_cases'] = [{key: case[key] for key in ('case_id', 'notes')}
-                                      for case in req['shared_solutions'][:2]
-                                      if isinstance(case, dict) and {'case_id', 'notes'} <= case.keys()]
         return json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
     if req['source'] in c_owner.SOURCES and req.get('i_owner'):
         return c_owner.instruction(req)
@@ -351,9 +423,6 @@ def _instruction(req, *, native_cases=True):
         rules += ('此单由你跟进至本单终态。授权范围为 scope 中的表、账号，'
                   '以及原程序自然窗口覆盖的同表同账户数据（含目标业务日）；不得动其他表或其他账户。'
                   '每轮回执都附本轮 JSON 的 ref。各阶段按中央指令继续，只有收到 execute 或 repair 指令才能启动写入。')
-    if req.get('shared_solutions'):
-        rules += ('shared_solutions 是经中央验收的历史案例。同表参考案例的异常表现可能不同。先核对其适用条件。'
-                  '可以复用已核实的排查方法，所有命令、范围、锁和权限仍以当前原生产代码及本轮授权为准。')
     if req.get('verified_wis_vn_profile'):
         rules += ('中央已完成共用 WIS.VN 紫鸟档案恢复。仍需核验本任务店铺、页面、目标日期和旧作业终态。'
                   '从已验证档案继续单键回补。范围以这一条批准的表、店铺和业务日为准，'
@@ -426,6 +495,11 @@ def _instruction(req, *, native_cases=True):
                 '若根因是入库不幂等（重跑会新增重复行或覆盖其他程序对同键的更新），'
                 '修复方向是让入库按业务键幂等：重复行不新增、新行插入、变更行更新，'
                 '不得靠收窄到只写目标表绕过。')
+        if req['source']=='rpa_J':
+            rules+=('仅隔离准备修复时，patch_root 须为实际绝对路径，最后两级是本次32位原单编号和 patch。'
+                    '仅当确实未更改原版、未启动生产且无写入时，顶层附 prepared_only=true、'
+                    'source_unchanged=true、production_write=false、started=false。'
+                    '顶层 reason 写明本单根因，solution.cause 不能省去顶层字段。计划必须指向采集源库。')
         if req['previous'].get('preflight_repair'):
             rules += ('在修复回执的 plan 中说明修复版的 database、table、account_column、account_value、'
                       'date_column、entry 和 locking。用留存报表或测试数据证明导入和上报只处理目标账户，'
@@ -497,8 +571,6 @@ def _instruction(req, *, native_cases=True):
             '已启动必须返回 status=completed 或 failed、实际业务作业号 run_id、started=true、terminal=true、'
             'full_scope_verified 布尔值（逐项核实原缺失部分）、platform_empty 布尔值、reason。'
             '跨日或月度补录请附 affected_business_dates，按实际影响的核算日列出 YYYY-MM-DD 字符串数组。'
-            '已成功且可复用时附 solution 对象，包含 cause（已确认根因）、applicability（适用条件）、'
-            'steps（2 至 4 个可复用的步骤字符串）。禁止包含凭据、账户名、具体业务日期、文件中的原始数据或本机路径。'
             '若仍在运行必须跟至终态，失联无法证明终态时返回 status=uncertain 和可追踪的 run_id。'
             '失败可归因为代码时返回 reason_code=collector_defect，附 defect_evidence 对象，'
             '包括 file、limitation、test，说明可复查的代码位置、缺陷和复现方法。'
@@ -563,9 +635,20 @@ def _instruction(req, *, native_cases=True):
 
 def remote_instruction(req):
     """Fit the relay text limit by losslessly removing an identical plan copy."""
-    message = instruction(req, native_cases=False)
+    message = instruction(req)
     if len(message) <= 16000:
         return message
+    if req.get('shared_solutions'):
+        # Advisory text must never displace the production scope or evidence.
+        req = dict(req, shared_solutions=[dict(c, notes=str(c.get('notes',''))[:220])
+                   for c in req['shared_solutions'][:2]])
+        message = instruction(req)
+        if len(message) <= 16000:
+            return message
+        req = dict(req, shared_solutions=[])
+        message = instruction(req)
+        if len(message) <= 16000:
+            return message
     previous = req.get('previous', {})
     if (isinstance(previous.get('plan'), dict)
             and json.dumps(previous.get('result'), sort_keys=True) == json.dumps(previous['plan'], sort_keys=True)
@@ -575,7 +658,7 @@ def remote_instruction(req):
         packed['previous']['result_equals_plan'] = True
         message = ('传输去重：previous.result_equals_plan=true 表示 previous.result 与 previous.plan 完全相同；'
                    '完整结果及方案均保留在 previous.plan，请按相同内容理解。\n'
-                   + instruction(packed, native_cases=False))
+                   + instruction(packed))
     if len(message) > 16000:
         # The controller retains the complete packet; source-side session records
         # remain the authority for evidence removed from the transport copy.
@@ -605,7 +688,11 @@ def remote_instruction(req):
                                                 controller_archive=str(archive))
             message = ('历史证据另存完整档案，未截断。执行或审计所需证据必须从source_session的原会话完整核实；'
                        '不能访问或证据不足时返回blocked/uncertain，禁止凭摘要认定已启动、已结束或修复成功。\n'
-                       + instruction(packed,native_cases=False))
+                       + instruction(packed))
+    if len(message) > 16000 and req.get('shared_solution_lookup'):
+        # Even the response schema is optional at the relay limit.
+        return remote_instruction({k:v for k,v in req.items()
+                                   if k not in ('shared_solution_lookup','shared_solutions')})
     if len(message) > 16000:
         raise TransportSizeError('来源请求仍超过16000字符，完整记录已保留，暂停本任务等待处理')
     return message
@@ -650,6 +737,14 @@ def parse_result(text):
     except ValueError:
         return {'status':'uncertain','reason_code':'receipt_unstructured',
                 'reason':'未收到结构化执行回执，需核实原会话','retryable':True}
+
+
+def local_child_env(req, deadline, env=None):
+    if deadline is not None and req['phase'] in ('execute','repair','prepare_repair'):
+        import round_clock
+        env = dict(os.environ if env is None else env)
+        env[round_clock.ENV] = round_clock.iso(round_clock.cutoff(deadline, env.get(round_clock.ENV)))
+    return env
 
 
 def local_budget(timeout, deadline):
@@ -719,7 +814,7 @@ def gateway_replay(req,cfg,script,marker,*,tree,deadline,timeout=None):
     env=dict(os.environ,PYTHONPATH=str(owner),APP_CONFIG_FILE=str(owner/'config.yaml'),PYTHONIOENCODING='utf-8')
     workdir=api_workdir(cfg,req['phase'],req['ref'])
     workdir.mkdir(parents=True,exist_ok=True)
-    proc=tree.run([str(python),'-P',str(runner)],cwd=workdir,env=env,
+    proc=tree.run([str(python),'-P',str(runner)],cwd=workdir,env=local_child_env(req,deadline,env),
                   input=json.dumps(req).encode('utf-8'),timeout=local_budget(timeout,deadline))
     for line in reversed(proc.stdout.decode('utf-8',errors='replace').splitlines()):
         if line.startswith(marker):
@@ -819,6 +914,7 @@ def local_request(req, folder, tree, deadline):
                        '-C',str(workdir),'--output-last-message',str(folder/'last.txt'),'-']
             with (folder/'cli.log').open('ab') as log:
                 rc = tree.run(command,input=prompt.encode('utf-8'),cwd=workdir,stdout=log,
+                              env=local_child_env(req,deadline),
                               timeout=local_budget(local_timeout(req['phase']),deadline)).returncode
             result = (parse_result((folder/'last.txt').read_text(encoding='utf-8')) if rc==0 else
                       local_exit_result(req['phase'], rc,
@@ -1020,7 +1116,7 @@ def request_complete_receipt(client, peer, req, receipt, turns, save):
                     client_id=req['ref'] + ':complete-receipt',
                     text='回执格式不完整。仅重述本次已知结果，禁止重新执行或改动。保留原请求号、作业终态、计数。'
                          '不提供文件或测试清单。只回完整 JSON，少于1800字符。'
-                         + '保留 round_finished、status 和原因。'
+                         + '保留 round_finished、status 和原因。实际修复保留 solution 及实际 adopted_case_ids。'
                          + ('保留 started、terminal、availability、original_ref、repair_used、change_id、case 和 plan。' if req.get('i_owner') else '')
                          + ('保留合并单的全部 ledger_ids、job_code、account_id、account_name、business_day、run_id、table_results。' if req.get('paired_batch') else '')
                          + '原 ref=' + req['ref'])
@@ -1032,7 +1128,7 @@ def request_complete_receipt(client, peer, req, receipt, turns, save):
                       '保留原对象已有的ref、status、run_id、started/terminal、范围和核验结论，'
                       '诊断样本仅复报样本自身结论，不补造业务证据。业务检查阶段保留顶层'
                       'database/table/account_column/account_value/date_column/entry/locking；'
-                      '修复阶段保留必要文件清单及测试证据。缩短叙述，禁止省掉必要证据或编造结果。'
+                      '修复阶段保留 solution、adopted_case_ids、必要文件清单及测试证据。缩短叙述，禁止省掉必要证据或编造结果。'
                       '无法完整提供则返回uncertain及原因。原ref=' + req['ref'] + '，原phase=' + req['phase']))
     return True
 
@@ -1553,12 +1649,6 @@ def remote_poll(req,receipt,save):
             if task_budget.expired(req):
                 return None
             scope = req['scope']
-            if (not req.get('h_owner') and (peer == PEER or uses_taobao_receiver(req)) and req.get('shared_solutions')
-                    and 'solution_review' not in receipt):
-                context = {'status': req.get('shared_solution_lookup', 'hit'), 'cases': req['shared_solutions']}
-                receipt['solution_review'] = send_case_review(client, peer, scope['table'],
-                                                              req['ref'], req['phase'], context, scope=scope)
-                save(receipt)
             if peer == PEER:
                 scope = dict(scope, dispatch_mode='automatic') if native_action == 'check' else i_execution_scope(req)
             if handoff:

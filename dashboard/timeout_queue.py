@@ -4,9 +4,11 @@ import json
 import logging
 import time
 from datetime import datetime
+from pathlib import Path
 from uuid import uuid4
 
 import task_budget as budget
+import cg_slots
 from agent_check import original_probe_read
 import observation_gate
 import backfill_rollout
@@ -16,11 +18,11 @@ import tracking_scope
 import storage
 import window_review
 import executor_policy
-from unknown_watch import BEIJING, WORK_INTAKE, in_current_intake, work_days, identity
+from unknown_watch import BEIJING, RUNTIME, WORK_INTAKE, in_current_intake, work_days, identity
 from repair_policy import repair_deferred
 
 MANUAL='已达24小时，转人工关注，禁止自动重开'
-LABELS={'manual':'人工关注','tracking':'只跟踪原单','cooling':'等待冷却','waiting':'等待条件','verify':'核实恢复结果',
+LABELS={'expired':'已到最终时限','manual':'人工关注','tracking':'只跟踪原单','cooling':'等待冷却','waiting':'等待条件','verify':'核实恢复结果',
         'checking':'只读核查','ready':'等候原调度','running':'恢复处理中','resolved':'已退出待处理队列',
         'outside':'超出日期范围','paused':'暂停','limit':'次数已用完'}
 
@@ -54,21 +56,17 @@ def sync(db,now,days):
         FROM task_clock t JOIN gap g ON g.id=t.gap_id LEFT JOIN timeout_queue q ON q.gap_id=g.id
         WHERE t.deadline<=? AND {WORK_INTAKE} AND (g.state='timed_out'
         OR (g.state='recovered' AND g.notified IS NULL AND t.started+86400>?
-            AND g.detail='整单已满90分钟，停止自动重试和修复，保留原单结果')
+            AND g.detail IN (?, '整单已满90分钟，停止自动重试和修复，保留原单结果'))
         OR EXISTS(
             SELECT 1 FROM dispatch d WHERE d.gap_id=g.id))
-        AND (q.gap_id IS NULL OR q.round_start<t.started)""",(now,*days,now)).fetchall()
+        AND q.gap_id IS NULL""",(now,*days,now,budget.REASON)).fetchall()
     for g in pending:
         gid=g['id']
-        ref,_,ended=history(db,gid)
-        due=max(g['deadline']+budget.QUIET,ended+budget.QUIET,g['due'])
-        db.execute("""INSERT INTO timeout_queue
+        ref,_,_=history(db,gid)
+        db.execute("""INSERT OR IGNORE INTO timeout_queue
             (gap_id,first_start,round_start,until_at,next_check,status,detail,original,updated)
-            VALUES(?,?,?,?,?,'cooling',?,?,?)
-            ON CONFLICT(gap_id) DO UPDATE SET round_start=excluded.round_start,
-            next_check=excluded.next_check,original=excluded.original,status='cooling',
-            evidence=NULL,detail=excluded.detail,updated=excluded.updated,round_no=round_no+1""",
-            (gid,g['started'],g['started'],g['started']+budget.MAX_AGE,due,budget.REASON,ref,now))
+            VALUES(?,?,?,?,?,'expired',?,?,?)""",
+            (gid,g['started'],g['started'],g['started']+budget.MAX_AGE,now,budget.REASON,ref,now))
     items=db.execute("""SELECT q.*,g.state,g.due,g.payload,g.source, t.deadline, t.started,
             EXISTS(SELECT 1 FROM dispatch WHERE gap_id=g.id) busy
             FROM timeout_queue q JOIN gap g ON g.id=q.gap_id LEFT JOIN task_clock t ON g.id=t.gap_id
@@ -101,20 +99,24 @@ def sync(db,now,days):
         elif state=='recovered' and not r['busy'] and status not in ('verify','checking'):
             status,detail='verify','台账发生变化，仅核实恢复结果，不再采集'
             db.execute('UPDATE timeout_queue SET next_check=? WHERE gap_id=?',(now,gid))
-        elif r['busy'] and r['deadline'] and r['deadline']<=now:
-            status,detail='tracking','原任务未确认结束，禁止重复提交'
-        elif r['status']=='tracking' and not r['busy']:
-            ref,_,ended=history(db,gid)
-            db.execute("""UPDATE timeout_queue SET original=?,next_check=max(?,next_check) WHERE gap_id=?""",
-                       (ref,max(r['due'],ended+budget.QUIET),gid))
-            status,detail='cooling','已释放名额，等待冷却'
-        elif r['status']=='ready' and r['started'] and r['started']>r['round_start']:
-            status,detail='running','已按原次数续办，沿用24小时截止时间'
+        elif (r['busy'] or state!='recovered') and (
+                r['first_start']+budget.LIMIT<=now or r['deadline'] is not None and r['deadline']<=now):
+            if r['busy']:
+                status,detail='tracking','原任务未确认结束，禁止重复提交'
+            else:
+                status,detail='expired',budget.REASON
+                # Some receipts only reach history after the expiry sweep.
+                if r['status']=='tracking' or not r['original']:
+                    ref,_,_=history(db,gid)
+                    if ref:
+                        db.execute('UPDATE timeout_queue SET original=? WHERE gap_id=?',(ref,gid))
+        elif r['status']=='ready' and r['busy'] and r['started']:
+            status,detail='running','已按原次数续办，沿用原单90分钟截止时间'
         elif state=='blocked' and r['status']=='running' and not r['busy']:
             status,detail='limit','原任务已停止，保留原执行结论'
         elif r['status']=='ready' and not r['busy'] and r['next_check']<=now:
             status,detail='waiting','空闲确认已过期，须重新核实'
-        if status in ('manual','outside','waiting','cooling','checking','paused','limit') and state=='waiting':
+        if status in ('expired','manual','outside','waiting','cooling','checking','paused','limit') and state=='waiting':
             db.execute("UPDATE gap SET state='timed_out',detail=? WHERE id=? AND state='waiting'",(detail,gid))
         if (status,detail)!=(r['status'],r['detail']):
             db.execute('UPDATE timeout_queue SET status=?,detail=?,updated=? WHERE gap_id=?',(status,detail,now,gid))
@@ -129,7 +131,7 @@ def update(db,ids,status,detail,now,delay=budget.QUIET,proof=None):
              THEN json_patch(evidence,?)
              WHEN ? IN ('verify','checking') AND json_valid(evidence) AND json_extract(evidence,'$.recovered_single')=1
              THEN json_set(coalesce(?,'{}'),'$.recovered_single',1) ELSE ? END
-        WHERE gap_id=? AND status NOT IN ('resolved','manual','outside')""",
+        WHERE gap_id=? AND status NOT IN ('expired','resolved','manual','outside')""",
         [(status,detail[:320],now,now+delay,busy,raw,status,raw,raw,i) for i in ids])
 
 
@@ -137,27 +139,66 @@ def source_due(db,now):
     return [r[0] for r in db.execute(f"""SELECT source FROM timeout_probe
         WHERE coalesce(json_extract(packet,'$.read_after'),0)<=? UNION
         SELECT g.source FROM timeout_queue q JOIN eligible_gap g ON q.gap_id=g.id
-        WHERE ((q.status IN ('waiting','cooling','paused') AND g.state='timed_out')
+        WHERE ((q.status IN ('waiting','cooling','paused') AND g.state='timed_out' AND q.first_start>?
+                AND NOT EXISTS(SELECT 1 FROM task_clock t WHERE t.gap_id=q.gap_id AND t.deadline<=?))
           OR (q.status='verify' AND g.state='recovered')) AND {WORK_INTAKE}
           AND q.next_check<=? AND q.until_at>?
-          AND NOT EXISTS(SELECT 1 FROM timeout_probe b WHERE b.source=g.source)""",(now,*work_days(now),now,now))]
+          AND NOT EXISTS(SELECT 1 FROM timeout_probe b WHERE b.source=g.source)""",
+          (now,now-budget.LIMIT,now,*work_days(now),now,now))]
 
 
-def first_turn(db,source,now):
+def first_turn(db,source,now,*,ready_only=False):
     """Brief admission preference only. No job, remote session, or execution slot is claimed."""
     return db.execute(f"""SELECT g.*,q.status,q.original FROM timeout_queue q
         JOIN eligible_gap g ON g.id=q.gap_id
-        WHERE g.source=? AND g.attempts=0 AND q.until_at>? AND {WORK_INTAKE}
-        AND ((q.status='checking' AND g.state='timed_out' AND q.updated>?
+        WHERE g.source=? AND g.attempts=0 AND q.until_at>? AND q.first_start>? AND {WORK_INTAKE}
+        AND ((?=0 AND q.status='checking' AND g.state='timed_out' AND q.updated>?
              AND EXISTS(SELECT 1 FROM timeout_probe p WHERE p.source=g.source))
          OR (q.status='ready' AND g.state='waiting' AND q.next_check>? AND g.due<=?))
-        ORDER BY q.first_start,g.id LIMIT 1""",(source,now,*work_days(now),now-300,now,now)).fetchone()
+        ORDER BY q.first_start,g.id LIMIT 1""",
+        (source,now,now-budget.LIMIT,*work_days(now),int(ready_only),now-300,now,now)).fetchone()
+
+
+def independent_c_probe(db,first,req):
+    """A read-only timeout probe cannot claim the future repair's exclusive slot."""
+    if (not first or first['status']!='checking' or req.get('source')!='rpa_C'
+            or req.get('phase')!='execute' or not req.get('h_parallel')
+            or not cg_slots.family(req)):
+        return False
+    item=db.execute("SELECT ref,packet FROM timeout_probe WHERE source='rpa_C'").fetchone()
+    if not item:
+        return False
+    try:
+        packet=json.loads(item['packet'])
+        probe=packet['req']
+        check=probe['timeout_check']
+        scope=probe['scope']
+        if (probe['ref']!=item['ref'] or probe['phase']!='audit' or probe['source']!='rpa_C'
+                or check['source']!='rpa_C' or check.get('review_scope') or check.get('verify_only')
+                or first['id'] not in packet['ids'] or check['original_ref']!=first['original']
+                or probe['original_ref']!=first['original']
+                or check['targets'].get(str(first['ledger']))!=first['period']
+                or first['tbl']!=scope['table'] or scope['table']!=check['table']
+                or scope['job_code']!=check['job_code']):
+            return False
+        row=json.loads(first['payload'])
+        if any(row.get(k)!=scope.get(k) for k in ('job_code','account_id','account_name')):
+            return False
+        # Only compare platform / account identity. Actual reservations, unresolved
+        # originals and deployment locks still go through the usual admission checks.
+        other=cg_slots.family(dict(probe,phase='check',phase_contract=3))
+        return bool({other,cg_slots.family(req)}=={'jd','pdd'}
+                    and not cg_slots.accounts(scope) & cg_slots.accounts(req['scope']))
+    except (KeyError,TypeError,AttributeError,ValueError):
+        return False
 
 
 def reserved_for_other(db,req,gid,now,d):
     """Keep the first verified slot free; allow normal, independent parallel work."""
     source=req['source']
     first=first_turn(db,source,now)
+    if independent_c_probe(db,first,req):
+        first=first_turn(db,source,now,ready_only=True)
     if not first or first['id']==gid:
         return False
     if db.execute("SELECT 1 FROM timeout_queue WHERE gap_id=? AND original=? AND status='ready'",
@@ -187,12 +228,14 @@ def reserved_for_other(db,req,gid,now,d):
 def candidates(db,source,now):
     rows=db.execute(f"""SELECT g.*,q.original,q.until_at,q.next_check,q.round_no FROM timeout_queue q
         JOIN eligible_gap g ON g.id=q.gap_id WHERE g.source=? AND {WORK_INTAKE}
-        AND ((g.state='timed_out' AND q.status IN ('waiting','cooling','paused'))
+        AND ((g.state='timed_out' AND q.status IN ('waiting','cooling','paused') AND q.first_start>?
+              AND NOT EXISTS(SELECT 1 FROM task_clock t WHERE t.gap_id=q.gap_id AND t.deadline<=?))
              OR (g.state='recovered' AND q.status='verify'))
         AND q.until_at>? ORDER BY
           CASE WHEN q.next_check<=? AND g.state='timed_out' AND g.attempts=0 THEN 0
                WHEN g.state='timed_out' AND ? AND q.next_check<=? THEN 1 ELSE 2 END,
-          q.next_check,q.first_start,g.id""",(source,*work_days(now),now,now,backfill_rollout.enabled(source),now)).fetchall()
+          q.next_check,q.first_start,g.id""",
+          (source,*work_days(now),now-budget.LIMIT,now,now,now,backfill_rollout.enabled(source),now)).fetchall()
     if not rows or rows[0]['next_check']>now:
         return []
     lead=rows[0]
@@ -413,8 +456,12 @@ def reopen(db,rows,req,answer,now):
                         or {str(row['ledger']):row['period'] for row in rows}!=checkpoint['targets']
                         or not order_checkpoint.verified(checkpoint,answer)):
                     return False
+            # A readiness reply cannot renew a task, including a pre-upgrade
+            # probe that returns after a restart. Validate all members atomically.
             current=db.execute("""SELECT g.*,q.original,q.until_at,q.status FROM eligible_gap g JOIN timeout_queue q
-                    ON g.id=q.gap_id WHERE g.id=? AND g.state='timed_out'""",(g['id'],)).fetchone()
+                    ON g.id=q.gap_id JOIN task_clock t ON t.gap_id=g.id
+                    WHERE g.id=? AND g.state='timed_out' AND t.deadline>? AND t.expired_at IS NULL
+                    AND q.first_start>?""",(g['id'],now,now-budget.LIMIT)).fetchone()
             if (not current or current['status']!='checking' or current['original']!=req['original_ref']
                     or current['until_at']<=now or not in_current_intake(json.loads(current['payload']),now)
                     or current['payload']!=g['payload'] or current['attempts']!=g['attempts']
@@ -427,10 +474,7 @@ def reopen(db,rows,req,answer,now):
         else:
             update(db,ids,'ready','条件已核实，等待原调度复核',now,180,
                    {k:v for k,v in answer.items() if k!='window_review_only'})
-        # Only the 90-minute round changes. The 24h horizon, gap ID, history,
-        # repair evidence, attempts, ledger and external job rows are untouched.
-        db.executemany('DELETE FROM task_clock WHERE gap_id=? AND deadline<=?',[(i,now) for i in ids])
-        db.executemany("""UPDATE gap SET state='waiting',due=?,detail='超时后条件已核实，沿原单继续'
+        db.executemany("""UPDATE gap SET state='waiting',due=?,detail='条件已核实，保留原执行截止时间'
                           WHERE id=? AND state='timed_out'""",[(now,i) for i in ids])
     return True
 
@@ -524,9 +568,22 @@ def window_delay(answer,now):
         return None
 
 
-def schedule_delay(result,now,delay):
+def schedule_delay(result,now,delay,req=None):
     from unknown_watch import COOLDOWN
+    from round_clock import window
+    req=req or {}
+    deadline=min((req[k] for k in ('task_deadline','episode_until') if req.get(k)),default=None)
     appointment=window_delay(result,now)
+    if (deadline and appointment is None and isinstance(result,dict)
+            and result.get('reason_code')=='scheduled_resource_conflict'
+            and result.get('started') is False):
+        return min(delay,max(0,deadline-now))
+    if deadline and appointment is not None:
+        slot=result['next_window']
+        if not window(now+appointment,datetime.fromisoformat(slot['end']).timestamp(),
+                      slot['required_seconds'],deadline,now+COOLDOWN):
+            # Keep the raw receipt for audit. The normal sweep owns expiry and recovery.
+            return max(0,deadline-now)
     return max(COOLDOWN,appointment) if appointment is not None else delay
 
 
@@ -597,6 +654,14 @@ def work(db,conn,source,d,finance=False):
                     (json.dumps(p,ensure_ascii=False),source,req['ref'])).rowcount:
                 raise RuntimeError('superseded recovery probe')
     verify=req['timeout_check'].get('verify_only')
+    if not verify:
+        # Pending probes can outlive a service restart or the business cutoff.
+        # A read-only check of a confirmed recovery is independent of retry eligibility.
+        marks=','.join('?' for _ in p['ids'])
+        cutoff=db.execute(f"""SELECT min(min(q.first_start+?,coalesce(t.deadline,0)))
+            FROM timeout_queue q LEFT JOIN task_clock t ON t.gap_id=q.gap_id
+            WHERE q.gap_id IN ({marks})""",(budget.LIMIT,*p['ids'])).fetchone()[0]
+        req['task_deadline']=min(req['task_deadline'],cutoff or now)
     multi=verify and req['timeout_check'].get('verification')==recovered_batch.VERSION
     eligible=any if multi and p.get('sent') else all
     valid=eligible(g and g['state']==('recovered' if verify else 'timed_out') and g['until_at']>now and in_current_intake(json.loads(g['payload']),now)
@@ -608,7 +673,7 @@ def work(db,conn,source,d,finance=False):
         req['task_deadline']=min(now,req['task_deadline'])
     answer=None
     try:
-        if source=='api':
+        if source=='api' and valid and now<req['task_deadline']:
             answer=d.local_poll(req,deadline=req['task_deadline'])
         elif p.get('request_id') or p.get('session'):
             # An expired probe cannot authorize work. Never extend its original deadline.
@@ -677,16 +742,96 @@ def work(db,conn,source,d,finance=False):
     logging.info('Timeout preflight %s gaps=%s resumed=%s',source,p['ids'],ok)
 
 
+def _hold_overview(db,now,stamp):
+    """Display original requests, not one row per covered day. Never infer release from tracking."""
+    columns={r[1] for r in db.execute('PRAGMA table_info(hold_reconcile)')}
+    if not {'ref','gap_id','stage','detail','checked','next_check'}<=columns:
+        return ''
+    rows=db.execute("""WITH checks AS (
+        SELECT h.ref,h.gap_id,h.stage,h.detail,h.checked,h.next_check,d.id active,d.receipt
+        FROM hold_reconcile h LEFT JOIN dispatch d ON d.id=h.ref AND d.gap_id=h.gap_id
+        WHERE h.stage!='released' OR h.checked>=? OR d.id IS NOT NULL
+        UNION ALL
+        SELECT d.id,d.gap_id,'verify','尚无原单退出证明',NULL,NULL,d.id,d.receipt
+        FROM dispatch d LEFT JOIN task_clock t ON t.gap_id=d.gap_id
+        WHERE (d.machine='tracking:'||d.id OR t.deadline<=?)
+        AND NOT EXISTS(SELECT 1 FROM hold_reconcile h WHERE h.ref=d.id AND h.gap_id=d.gap_id))
+        SELECT c.*,g.source,g.tbl,g.period,t.deadline FROM checks c
+        LEFT JOIN gap g ON g.id=c.gap_id LEFT JOIN task_clock t ON t.gap_id=c.gap_id
+        ORDER BY c.stage='released',c.next_check,c.ref""",(now-86400,now)).fetchall()
+    if not rows:
+        return ''
+    out=['<h2>异常自检与原单收尾</h2>',
+         '<p>转入跟踪只退还调度名额。是否还占用生产资源，要核对原单。已撤位仅显示最近 24 小时的记录。</p>',
+         '<table><tr><th>机器 / 编号</th><th>数据表 / 业务日期</th><th>核查状态</th>'
+         '<th>上次核查</th><th>下次核查</th><th>阻塞原因或处理结果</th></tr>']
+    for r in rows:
+        try:
+            receipt=json.loads(r['receipt'] or '{}')
+            activity=isinstance(receipt,dict) and tracking_scope.live(receipt)
+        except (TypeError,ValueError,RecursionError):
+            activity=False
+        stage=r['stage']
+        expired=r['deadline'] is not None and r['deadline']<=now
+        if stage=='released' and not r['active']:
+            label='已撤位'
+        elif stage in ('mismatch','released'):
+            label='原单记录不一致，待核实'
+        elif stage=='releasing':
+            label='已确认退出，等待撤位'
+        elif activity:
+            label=('已超时，' if expired else '')+'原回执有生产活动迹象，待核实'
+        else:
+            label=('已超时，' if expired else '')+'原单是否退出待核实'
+        machine='主控本机' if r['source']=='api' else (r['source'] or '未知').removeprefix('rpa_')+' 机'
+        next_check=stamp(r['next_check']) if label!='已撤位' else '—'
+        cells=(f"{machine} / {r['gap_id']}",f"{r['tbl'] or '—'} / {r['period'] or '—'}",
+               label,stamp(r['checked']),next_check,r['detail'] or '暂无核查说明')
+        out.append('<tr>'+''.join('<td>'+html.escape(str(v))+'</td>' for v in cells)+'</tr>')
+    return ''.join(out)+'</table>'
+
+
+def _memory_overview(runtime,outbox):
+    """Only local, persisted evidence. No network, catalog lookup or event submission."""
+    notes=[]
+    try:
+        pending=sum(1 for p in outbox.glob('*.json') if len(p.stem)==32
+                    and all(c in '0123456789abcdef' for c in p.stem) and not p.is_symlink() and p.is_file())
+        if pending:
+            notes.append(f'主控本机离线队列有 {pending} 个待补传文件，未统计远端。')
+    except OSError:
+        pass
+    try:
+        report=json.loads((runtime.parent/'repair-memory'/'report.json').read_text(encoding='utf-8-sig'))
+        generated=datetime.strptime(report['generated_at'],'%Y-%m-%d %H:%M:%S')
+        summary=report['summary']
+        fields=('lookups','adopted','success','pending_publish')
+        if (report['day']==generated.date().isoformat() and isinstance(summary,dict)
+                and all(type(summary[k]) is int and summary[k]>=0 for k in fields)):
+            notes.append(f"经验报告生成于 {generated:%Y-%m-%d %H:%M}。当天查询 {summary['lookups']} 单，"
+                         f"采用 {summary['adopted']} 个案例，验证成功 {summary['success']} 个，"
+                         f"待发布 {summary['pending_publish']} 个。")
+    except (OSError,ValueError,KeyError,TypeError,RecursionError):
+        pass
+    return '<h2>共享修复经验</h2><p>'+'<br>'.join(notes)+'</p>' if notes else ''
+
+
 def overview(db,path,now):
     def stamp(t):
-        return datetime.fromtimestamp(t,BEIJING).strftime('%m-%d %H:%M') if t else '—'
+        try:
+            return datetime.fromtimestamp(t,BEIJING).strftime('%m-%d %H:%M') if t else '—'
+        except (TypeError,ValueError,OverflowError,OSError):
+            return '—'
     rows=db.execute("""SELECT g.source,g.tbl,g.period,g.payload,g.attempts,g.state,q.*
                        FROM timeout_queue q JOIN gap g ON q.gap_id=g.id
                        WHERE q.status!='resolved' ORDER BY q.status='manual' DESC,q.until_at,g.id""").fetchall()
     out=['<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><meta http-equiv="refresh" content="60">',
          '<title>超时回补跟踪</title><style>body{font:16px/1.55 "Microsoft YaHei",sans-serif;background:#f1f5f9;color:#142d46;margin:4%}table{border-collapse:collapse;background:white;width:100%}th,td{padding:12px;text-align:left;border-bottom:1px solid #e2e8f0;overflow-wrap:anywhere}th{background:#174761;color:white}th:nth-child(2){width:24%}th:last-child{width:28%}b{color:#aa4200}small{color:#516573}h1{letter-spacing:.04em}</style>',
          '<h1>超时回补跟踪</h1>',f'<p>北京时间 {stamp(now)} 更新　<b>人工关注 {sum(r["status"]=="manual" for r in rows)} 条</b>　未收尾 {len(rows)} 条</p>',
-         '<p>按今天和昨天的上报时间安排新任务。每轮 90 分钟，超时冷却 30 分钟。从第一次执行起满 24 小时停止新派单，仍在运行的任务继续跟踪。</p>',
+         '<p>按今天和昨天的上报时间安排新任务。同一缺口从首次实际执行起最多 90 分钟，到期不再自动重开。未确认结束的原单继续跟踪，满 24 小时转人工关注。</p>',
+         _hold_overview(db,now,stamp),
+         _memory_overview(RUNTIME,Path.home()/'.rpa-memory'/'outbox') if path.parent==RUNTIME else '',
+         '<h2>按业务日期跟踪超时任务</h2>',
          '<table><tr><th>机器 / 编号</th><th>店铺 / 数据表</th><th>业务日期</th><th>上报时间</th><th>状态</th><th>转人工时间</th><th>处理情况</th></tr>']
     esc=lambda v:html.escape(str(v))
     for r in rows:

@@ -65,9 +65,8 @@ class DirectRepair(unittest.TestCase):
         self.assertEqual(req['h_owner'],dict(ordinary=3,repairs=2,repair_paused=False))
         self.assertNotIn('plan',req['previous'])
         flight=self.db.execute('SELECT * FROM dispatch').fetchone()
-        with patch.object(dispatch,'held',return_value=True),patch.object(dispatch,'lookup',side_effect=AssertionError('lookup')),\
+        with patch.object(dispatch,'held',return_value=True),patch('solution_memory.lookup',side_effect=AssertionError('lookup')),\
                 patch.object(dispatch,'plan_ok',side_effect=AssertionError('preapproval')),\
-                patch.object(dispatch,'review_failed_case',side_effect=AssertionError('review')),\
                 patch.object(dispatch,'poll_remote_until',return_value={'status':'wait','started':False}) as send:
             dispatch.run_flight(self.db,None,flight,automatic=True)
         send.assert_called_once()

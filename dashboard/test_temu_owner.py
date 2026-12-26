@@ -75,6 +75,23 @@ class TestOwnerApproval(unittest.TestCase):
         self.assertIn('password_not_filled',text)
         self.assertNotIn('--until '+str(int(self.now+70000)),text)
 
+    def test_auto_login_is_limited_to_two_store_routes(self):
+        from h_owner import login_policy
+        uk = dict(self.req['scope'], table='amazon_uk_ad_spend_record',
+                  job_code='voyage:amazon_uk_ad_spend',account_id=-7)
+        for scope in (uk,self.req['scope']):
+            req = dict(self.req,scope=scope)
+            self.assertIn('自动登录',login_policy(req))
+            self.assertIn('密码错误立即停止',login_policy(req))
+            for other in (dict(req,source='rpa_H'),dict(req,scope=dict(scope,account_id=-99)),
+                          dict(req,scope=dict(scope,table='other'))):
+                self.assertNotIn('自动登录',login_policy(other))
+        self.req.update(temu_owner=True,d_exclusive=True)
+        text = agent.remote_instruction(self.req)
+        self.assertIn('已证实自动登录程序缺陷',text)
+        self.assertIn('保留采集前审批',text)
+        self.assertNotIn('验证码、登录失效、平台限流不改代码',text)
+
     def test_approval_bound_to_current_report_and_original_delivery(self):
         self.req.update(d_exclusive=True,temu_owner=True)
         data=flow.build(self.req,self.packet,self.row,self.now)

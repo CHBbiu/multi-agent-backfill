@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 import importlib
+import os
 import re
 import sys
+import time
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from i_production import (JUGUANG_AGREEMENT_POLICY, PROTOCOL as I_PROTOCOL, SOURCE as I_SOURCE,
@@ -357,7 +359,29 @@ def native_route(row, plan=None):
                  database=plan['database'] if plan else '')
 
 
+def backfill_end():
+    """Inherit the original operator deadline, capped at one round for a direct call."""
+    ceiling = time.time() + 90 * 60
+    value = os.environ.get('BACKFILL_NOT_AFTER')
+    if value is None:
+        return ceiling
+    try:
+        limit = datetime.fromisoformat(value)
+        if limit.utcoffset() is None:
+            raise ValueError
+        return min(ceiling, limit.timestamp())
+    except (ValueError, OverflowError, OSError) as exc:
+        raise NativeError('回补截止时间缺少时区或格式不正确') from exc
+
+
+def child_deadline(end):
+    return datetime.fromtimestamp(end, timezone.utc).isoformat()
+
+
 def run_native(plan):
+    end = backfill_end()
+    if time.time() >= end:
+        raise NativeError('已到原单截止时间，未启动采集')
     # Launched with the production repo as cwd and its own Python interpreter.
     sys.path.insert(0, str(Path.cwd()))
     if plan.get('source_type') == C_SOURCE:
@@ -367,6 +391,8 @@ def run_native(plan):
 
         if get_task(plan['job_code']) is None:
             raise NativeError('C 机生产调度中找不到该任务')
+        if time.time() >= end:
+            raise NativeError('原单已到期，未启动采集')
         result = execute_task(plan['job_code'], plan['args'])
         reporter = Bridge(Path.cwd() / 'data')
         try:
@@ -390,7 +416,12 @@ def run_native(plan):
             merchant = getattr(models, 'MERCHANTS_BY_CODE', {}).get(plan['account_value'])
             if getattr(merchant, 'browser_port', None) != plan['browser_port']:
                 raise NativeError('生产商家档位与台账账号绑定不一致')
-    scheduled = replace(matching[0], args=('run', *plan['args']), retries=0, notify_completion=False)
+    seconds = int(end - time.time())
+    if seconds < 1:
+        raise NativeError('原单已到期，未启动采集')
+    # Override only the per-call copy. The scheduler otherwise uses the daily job's shorter limit.
+    scheduled = replace(matching[0], args=('run', *plan['args']), retries=0, notify_completion=False,
+                        timeout_seconds=seconds)
     return 0 if run_task(scheduled) else 1
 
 

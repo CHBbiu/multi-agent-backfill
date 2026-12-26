@@ -229,7 +229,8 @@ class DProductionRoutes(unittest.TestCase):
             self.db.execute("DELETE FROM dispatch WHERE machine='rpa_D#2'")
         self.assertEqual(self.enqueue()['rpa_D#2'],self.rows[5]['table_name'])
 
-    def test_even_four_distinct_legacy_platforms_cannot_launch_four_collectors(self):
+    @patch.object(dispatch.cd_direct,'catalog_enabled',return_value=False)
+    def test_even_four_distinct_legacy_platforms_cannot_launch_four_collectors(self,_legacy):
         for i,job in enumerate(('five_rpa:tiktok_creator','voyage:shopee_vn_sales_orders',
                                 'voyage:amazon_us_orders','voyage:temu_product_sales_management'),1):
             self.add(i,'rpa_D',job)
@@ -410,6 +411,20 @@ class DParallel(unittest.TestCase):
                 dict(req,phase='audit',original_ref='old')))
             self.assertNotIn('scripts.d_invitation_backfill',agent.remote_instruction(
                 dict(req,phase='repair',h_parallel=False)))
+
+    def test_us_invitation_requires_full_window_before_capture_only(self):
+        self.seed(1,'voyage:tiktok_us_target_invitation',(7495333522684546038,'WIS US Store'))
+        self.enqueue()
+        req=next(iter(self.active().values()))
+        for phase in ('execute','repair'):
+            prompt=agent.remote_instruction(dict(req,phase=phase,h_parallel=phase=='execute'))
+            self.assertIn('至少连续 2100 秒',prompt)
+            self.assertIn('--check 和持原锁启动采集前均要重算',prompt)
+            self.assertNotIn('不预判未来排期',prompt)
+        audit=agent.remote_instruction(dict(req,phase='audit',original_ref='old'))
+        self.assertNotIn('至少连续 2100 秒',audit)
+        other=dict(req,scope=dict(req['scope'],job_code=JOBS[0]),d_collection='vn_background')
+        self.assertNotIn('至少连续 2100 秒',agent.remote_instruction(other))
 
     def test_no_profile_recovery_while_even_one_background_task_is_active(self):
         self.seed(1,JOBS[1])

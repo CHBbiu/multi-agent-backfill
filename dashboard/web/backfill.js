@@ -149,7 +149,7 @@ async function runBackfillAction(event) {
       body: JSON.stringify(payload)});
     if (run !== scopeVersion) return;
     byId('confirm-dialog').close();
-    setTab(true);
+    setTab('jobs');
   } catch (error) {
     if (run !== scopeVersion) return;
     showError(byId('confirm-error'), readableError(error));

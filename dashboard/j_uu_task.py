@@ -17,6 +17,7 @@ from tools.agent_quota_watch import device_inventory, run_command, terminal_json
 import j_uu
 import task_budget
 from j_uu_source import HOST
+from uu_fallback import unique_device
 
 EXE=r'D:\uu远程\GameViewer\bin\uuyc-cli.exe'
 SCRIPT=HERE/'j_uu_source.py'
@@ -25,10 +26,9 @@ STATE=HERE/'runtime/unknown-watch/state.sqlite3'
 
 def target():
     items=device_inventory(EXE)
-    matches=[device for device in items if device.get('deviceName','').casefold()==HOST.casefold()]
-    if len(matches)!=1 or matches[0].get('isOnline') is not True:
+    device=unique_device(HOST,items)
+    if device is None:
         raise RuntimeError('device')
-    device=matches[0]
     result=run_command([EXE,'term','-d',device['deviceId'],'ls','--json'],timeout=20)
     if result.returncode or json.loads(result.stdout[result.stdout.index('{'):]).get('success') is not True:
         raise RuntimeError('terminal')

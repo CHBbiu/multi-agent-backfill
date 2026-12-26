@@ -7,7 +7,7 @@ automatic reservation, synthetic ledger identity or bridge replay here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
 import json
 import os
@@ -312,6 +312,7 @@ def run_order(backend, req, p, folder):
     # The native executor takes its original mutex. The service verifies
     # and takes the DB lease. We never acquire, renew or release that lease.
     started = time.time()
+    check(started < manual_deadline(), '原单已到期，未启动')
     (folder / 'started').touch(exist_ok=False)
     result = execute_task(p.task, list(p.args))
     if not result.get('run_id') and str(result.get('error', '')).startswith('资源正在被其他任务使用: '):
@@ -360,6 +361,7 @@ def archive_receipt(req, manifest, summary, write):
 def archive_once(req, p, output, write):
     check(not output.exists(), '拒绝复用其他批次的归档报告')
     cmd = archive_command(p, output, write)
+    check(time.time() < manual_deadline(), '已到截止时间，停止后续归档步骤')
     code = subprocess.call(cmd, cwd=old.PROD, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     check(code == 0, '原小时归档程序未成功结束')
@@ -495,6 +497,17 @@ def worker(ref, number):
     old.write_result(folder, reply)
 
 
+def manual_deadline():
+    ceiling = time.time() + 90 * 60
+    raw = os.environ.get('BACKFILL_NOT_AFTER')
+    if raw is None:
+        return ceiling
+    stamp = datetime.fromisoformat(raw)
+    if stamp.utcoffset() is None:
+        raise ValueError('missing timezone')
+    return min(ceiling, stamp.timestamp())
+
+
 def execute_local(req):
     """Manual source operator only. This function is never installed as a network verb."""
     mode = inspect_target(req)
@@ -505,6 +518,12 @@ def execute_local(req):
     folder, number = next_attempt(req)
     if folder.exists():
         return old.cached(req, folder)
+    try:
+        end = manual_deadline()
+    except (ValueError, OSError, OverflowError):
+        return refused(req, '原单截止时间无效，未启动')
+    if end <= time.time():
+        return refused(req, '原单已到期，未启动')
     STATE.mkdir(exist_ok=True)
     active = STATE / 'manual.active'
     try:
@@ -522,9 +541,10 @@ def execute_local(req):
         (folder / 'request.json').write_text(json.dumps(req, ensure_ascii=False), encoding='utf8')
         child = subprocess.Popen([str(old.PYTHON), '-I', '-B', '-X', 'utf8',
                                   str(Path(__file__).resolve()), '--worker', req['ref'], str(number)],
+                                 env=dict(os.environ, BACKFILL_NOT_AFTER=datetime.fromtimestamp(end, timezone.utc).isoformat()),
                                  cwd=old.PROD, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        child.wait(timeout=5400)
+        child.wait(timeout=max(0, end - time.time()))
         return old.cached(req, folder)
     except (OSError, subprocess.TimeoutExpired):
         return old.uncertain(req)

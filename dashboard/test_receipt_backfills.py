@@ -225,7 +225,7 @@ class VerifiedGap(unittest.TestCase):
         proof = dict(status='completed',started=True,terminal=True,run_id='actual',full_scope_verified=True)
         gap = self.db.execute('SELECT * FROM gap').fetchone()
         with (patch.object(dispatch,'latest',return_value=row),patch.object(dispatch,'release'),
-              patch.object(dispatch,'case_payload',return_value=None),patch.object(dispatch,'verify',return_value=True),
+              patch('solution_memory.case_payload',return_value=None),patch.object(dispatch,'verify',return_value=True),
               patch.object(dispatch.time,'time',return_value=self.now),
               patch.object(dispatch.subprocess,'run',return_value=Mock(returncode=0,stdout='{"message_id":"ok"}')) as send):
             dispatch.complete(self.db,None,{'id':'first'},gap,req,proof,finance=True)

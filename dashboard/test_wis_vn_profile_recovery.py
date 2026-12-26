@@ -193,6 +193,72 @@ class WisVnProfileRecovery(unittest.TestCase):
         packet = json.loads(flight['receipt'])['req']['profile_recovery']
         self.assertEqual(datetime.fromisoformat(packet['expires_at']).astimezone(BEIJING).date().isoformat(), self.day)
 
+    def test_shortest_member_deadline_is_sent_and_ttl_does_not_start_a_clock(self):
+        self.add(1, 0)
+        self.add(2, 1)
+        with self.db:
+            self.db.execute("INSERT INTO task_clock VALUES(2,?,?,'running',NULL)",(self.now-5250,self.now+150))
+        flight = self.schedule()
+        receipt = json.loads(flight['receipt'])
+        self.assertEqual(receipt['deadline'],self.now+150)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM task_clock').fetchone()[0],1)
+        with self.db:
+            self.db.execute("UPDATE task_clock SET deadline=? WHERE gap_id=2",(self.now+40,))
+        remote, _ = self.run_flight(flight,None)
+        sent = remote.call_args.args[0]
+        packet = sent['profile_recovery']
+        self.assertEqual(datetime.fromisoformat(packet['expires_at']).timestamp(),self.now+40)
+        self.assertEqual(sent['task_deadline'],self.now+40)
+        self.assertEqual(self.db.execute("SELECT min(started) FROM task_clock").fetchone()[0],self.now-5250)
+
+    def test_expired_or_paused_member_prevents_stale_reservation(self):
+        self.add(1,0)
+        self.add(2,1)
+        gaps = recovery.candidates(self.db,self.now)
+        with self.db:
+            self.db.execute("INSERT INTO task_clock VALUES(2,?,?,'running',NULL)",(self.now-5400,self.now))
+        with patch.object(recovery, 'time', Mock(time=Mock(return_value=self.now))):
+            recovery.enqueue(self.db,self.conn,gaps,latest=self.latest,original_busy=lambda *_:False)
+        self.assertFalse(self.db.execute('SELECT 1 FROM dispatch').fetchone())
+        with self.db:
+            self.db.execute("DELETE FROM task_clock")
+        flight = self.schedule()
+        with self.db:
+            self.db.execute("INSERT INTO automatic_source_pause VALUES('rpa_D','test pause')")
+        remote, _ = self.run_flight(flight,None)
+        remote.assert_not_called()
+        self.assertFalse(self.db.execute('SELECT 1 FROM dispatch').fetchone())
+
+    def test_deadline_crossed_while_acquiring_hold_cancels_before_send(self):
+        self.add(1,0)
+        self.add(2,1)
+        flight = self.schedule()
+        def acquire(*args):
+            with self.db:
+                self.db.execute("INSERT INTO task_clock VALUES(2,?,?,'running',NULL)",(self.now-5400,self.now))
+            return True
+        remote, release = Mock(), Mock()
+        with patch.object(recovery,'time',Mock(time=Mock(return_value=self.now))):
+            recovery.run(self.db,self.conn,flight,json.loads(flight['receipt']),latest=self.latest,
+                         original_busy=lambda *_:False,hold=acquire,release=release,remote_poll=remote)
+        remote.assert_not_called()
+        release.assert_called_once()
+        self.assertEqual(release.call_args.args[2],'AUTO_EXPIRED')
+        self.assertFalse(self.db.execute('SELECT 1 FROM dispatch').fetchone())
+
+    def test_no_new_submission_in_read_only_grace_period(self):
+        self.add(1,0)
+        self.add(2,1)
+        flight = self.schedule()
+        self.assertEqual(json.loads(flight['receipt'])['deadline'],self.now+recovery.REQUEST_TTL)
+        self.assertFalse(self.db.execute('SELECT 1 FROM task_clock').fetchone())
+        self.run_flight(flight,None)
+        retained = self.db.execute("SELECT * FROM dispatch").fetchone()
+        remote, release = self.run_flight(retained,None,self.now+recovery.REQUEST_TTL)
+        remote.assert_not_called()
+        release.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT id FROM dispatch').fetchone()[0],flight['id'])
+
     def test_live_ledger_is_rechecked_before_contacting_source(self):
         self.add(1, 0)
         self.add(2, 1)
@@ -231,7 +297,7 @@ class WisVnProfileRecovery(unittest.TestCase):
         gap = self.db.execute('SELECT * FROM gap WHERE ledger=?', (row['id'],)).fetchone()
         result = dict(status='completed', started=True, terminal=True, run_id='creator-vn-proof', full_scope_verified=True)
         with (patch.object(dispatch, 'latest', return_value=ready), patch.object(dispatch, 'release'),
-              patch.object(dispatch, 'query', return_value=columns), patch.object(dispatch, 'case_payload', return_value=None),
+              patch.object(dispatch, 'query', return_value=columns), patch('solution_memory.case_payload', return_value=None),
               patch.object(dispatch, 'one', return_value={'n':4}) as count):
             dispatch.complete(self.db, self.conn, ordinary, gap, req, result)
         self.assertEqual(count.call_args.args[2][0], recovery.SHOP_ID)

@@ -45,6 +45,7 @@ def budget(row, previous, attempts, repairs):
 def phase(remaining, previous):
     # An ordinary run can share a slot. A local update must own the machine.
     if remaining['ordinary'] and not (previous.get('preflight_repair')
+            or previous.get('slider_repair')
             or previous.get('confirmed_defect') or previous.get('repair_attempts')
             or previous.get('repair_rounds') or previous.get('pending_case')):
         return 'execute'
@@ -143,7 +144,7 @@ def instruction(req, collection_rules):
                   '自动单的 reported_at 北京时间日期须等于 automatic_report_day 且为今天或昨天，不接受未来时间。'
                   '遵守冷却、业务锁、原暂停和权限。禁止修改调度、凭据和数据库结构，禁止手改台账。'
                   + WRITE_RULE + RUN_RULE +
-                  '共享案例自行参考。仅用项目已授权的官方自动登录和短信流程，登录后核对身份。'
+                  '仅用项目已授权的官方自动登录和短信流程，登录后核对身份。'
                   '遇本人验证、限流或锁定停止提交，禁止绕过。需要本人验证时至少30分钟后复查。'
                   '一次只启动一次定向回补。实际遇验证码、登录失效、平台限流立即结束，每单只计一次失败。'
                   '分别附 access_failure=captcha、login 或 rate_limit。启动前被拦也返回 blocked、started=false，'

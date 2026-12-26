@@ -68,8 +68,7 @@ class IOwner(unittest.TestCase):
             self.assertIn(word,message)
         self.assertNotIn('previous.patch',message)
         with (patch.object(d,'held',return_value=True),patch.object(d,'plan_ok',side_effect=AssertionError),
-              patch.object(d,'review_failed_case',side_effect=AssertionError),
-              patch.object(d,'lookup',side_effect=AssertionError),
+              patch('solution_memory.lookup',side_effect=AssertionError),
               patch.object(d,'poll_remote_until',return_value=dict(status='wait',started=False)) as send):
             d.run_flight(self.db,None,self.flight(),automatic=True)
         send.assert_called_once()

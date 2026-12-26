@@ -41,6 +41,10 @@ class Recovery(unittest.TestCase):
         return {**ans,**self.delta}
 
     def seed(self,source='rpa_E',start=None,attempts=0,fixes=0,last=None):
+        """Default to a pending resource check *within* the first 90 min.
+
+        Explicit start tests exercise true expiry through the normal sweep.
+        """
         self.source=source
         row=self.x.row=dict(self.x.row,source_type=source)
         self.x.ledger[row['id']]=row
@@ -49,7 +53,14 @@ class Recovery(unittest.TestCase):
                 (source,w.identity(row),json.dumps(row,default=str),attempts,self.t))
             p=dict(result=last or dict(status='wait',started=False),repair_attempts=fixes)
             db.execute("insert into history values ('first',1,'execute',?,?)",(json.dumps(p),self.t-2000))
-            clock._record(db,[1],start or self.t-7200,'running')
+            if start is None:
+                start=self.t-2100
+                db.execute("UPDATE gap SET state='timed_out' WHERE id=1")
+                db.execute("""INSERT INTO timeout_queue
+                    (gap_id,first_start,round_start,until_at,next_check,status,detail,original,updated)
+                    VALUES(1,?,?,?,?,'waiting','','first',?)""",
+                    (start,start,start+clock.MAX_AGE,self.t,self.t))
+            clock._record(db,[1],start,'running')
         clock.sweep(self.db,self.t)
 
     def work(self,elapsed=0):
@@ -61,8 +72,8 @@ class Recovery(unittest.TestCase):
     def status(self):
         return self.db.execute('select status from timeout_queue where gap_id=1').fetchone()[0]
 
-    def test_all_remote_sources_same_policy_and_no_slot_during_cooling(self):
-        for name in ('rpa_C','rpa_D','rpa_E','rpa_G','rpa_H','rpa_I','rpa_J','rpa_K','rpa_Z'):
+    def test_hard_stop_on_all_sources_including_local_after_90min(self):
+        for name in ('rpa_C','rpa_D','rpa_E','rpa_G','rpa_H','rpa_I','rpa_J','rpa_K','rpa_Z','api'):
             with self.subTest(name=name):
                 with self.db as db:
                     db.execute('delete from timeout_queue')
@@ -70,12 +81,14 @@ class Recovery(unittest.TestCase):
                     db.execute("update gap set state='waiting'")
                 self.seed(name,self.t-5400)
                 self.work(1799)
-                self.assertEqual(self.status(),'cooling')
+                self.assertEqual(self.status(),'expired')
                 self.assertFalse(self.db.execute('select 1 from dispatch').fetchone())
                 self.work(1800)
-                self.assertEqual(self.status(),'ready')
-                self.assertEqual(self.db.execute('select attempts,state from gap').fetchone()[:],(0,'waiting'))
-        self.assertEqual(self.remote.call_count,9)
+                self.assertEqual(self.status(),'expired')
+                self.assertEqual(self.db.execute('select attempts,state from gap').fetchone()[:],(0,'timed_out'))
+                self.assertTrue(clock.due(self.db,1,self.t+1800))
+        self.local.assert_not_called()
+        self.remote.assert_not_called()
 
     def test_local_agent_uses_local_claim_proof_and_local_poll(self):
         self.seed('api')
@@ -211,8 +224,11 @@ class Recovery(unittest.TestCase):
                           dict(source='rpa_K'),dict(original_ended=False),dict(no_inflight=False),
                           dict(resources_free=False),dict(unblocked=False),dict(process_active=True),dict(evidence='')]):
             self.delta=override
-            self.work(i*1801)
+            with self.db:
+                self.db.execute("UPDATE timeout_queue SET next_check=?",(self.t+i,))
+            self.work(i)
             self.assertEqual(self.status(),'waiting')
+        self.assertEqual(self.remote.call_count,10)
 
     def test_finance_probe_can_pass_independent_readonly_audit_but_not_desktop(self):
         self.x.row=dict(self.x.row,job_code='voyage:tiktok_vn_finance_transactions',
@@ -240,19 +256,86 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.db.execute("select phase from dispatch where gap_id=1").fetchone()[0],'execute')
 
     def test_restart_keeps_first_start_and_attempts_repair_budget(self):
-        self.seed('rpa_C',attempts=3,fixes=1)
+        self.seed('rpa_C',start=self.t-7200,attempts=3,fixes=1)
         self.work()
         clock.migrate(self.db,self.t+20)
-        self.assertFalse(self.db.execute('select 1 from task_clock').fetchone())
+        self.assertEqual(self.db.execute('select started from task_clock').fetchone()[0],self.t-7200)
         self.assertEqual(self.db.execute('select attempts from gap').fetchone()[0],3)
         self.assertEqual(tq.history(self.db,1)[1]['repair_attempts'],1)
         r=dict(req=dict(source=self.source,ref='next',automatic_report_day='2026-12-09'),session='abc',
                execution_watch=dict(session='abc',since=self.t+22,turn=1,ref='next'))
         with self.db:
-            self.assertEqual(clock.bind(self.db,1,r,self.t+22),self.t+22+5400)
+            self.assertEqual(clock.bind(self.db,1,r,self.t+22),self.t-1800)
         clock.sweep(self.db,self.t+22+5400)
         q=self.db.execute('select * from timeout_queue').fetchone()
-        self.assertEqual((q['first_start'],q['round_no'],q['until_at']),(self.t-7200,2,self.t-7200+86400))
+        self.assertEqual((q['first_start'],q['round_no'],q['until_at']),(self.t-7200,1,self.t-7200+86400))
+
+    def test_upgrade_repairs_missing_and_restarted_clocks_before_admission(self):
+        self.seed('rpa_D',start=self.t-7200,attempts=2)
+        for status in ('ready','running'):
+            with self.subTest(status=status), self.db as db:
+                db.execute('DELETE FROM task_clock')
+                db.execute("UPDATE gap SET state='waiting'")
+                db.execute('UPDATE timeout_queue SET status=?,round_start=?,round_no=2,next_check=?',
+                           (status,self.t-90,self.t+180))
+                if status=='running':
+                    clock._record(db,[1],self.t-90,'running')
+                db.commit()
+                clock.migrate(db,self.t)
+                clock.migrate(db,self.t+1)
+                self.assertEqual(db.execute('SELECT started,deadline FROM task_clock').fetchone()[:],
+                                 (self.t-7200,self.t-1800))
+                self.assertEqual(db.execute('SELECT state,attempts FROM gap').fetchone()[:],('timed_out',2))
+                self.assertTrue(clock.due(db,1,self.t))
+                self.assertEqual(self.status(),'expired')
+                self.assertEqual(tq.candidates(db,self.source,self.t),[])
+
+    def test_abandoned_probe_is_not_submitted_after_expiry(self):
+        self.seed('rpa_D')
+        end=self.t+3300
+        p=tq.packet(tq.candidates(self.db,self.source,self.t),self.db,end-1)
+        with self.db as db:
+            db.execute("UPDATE timeout_queue SET status='checking'")
+            db.execute("INSERT INTO timeout_probe VALUES(?,?,?,?)",
+                       (self.source,p['req']['ref'],json.dumps(p),end-1))
+        self.work(3300)
+        self.remote.assert_not_called()
+        self.local.assert_not_called()
+        self.assertEqual(self.status(),'expired')
+        self.assertIsNone(self.db.execute('SELECT 1 FROM timeout_probe').fetchone())
+
+    def test_verified_wait_before_expiry_does_not_renew_clock(self):
+        self.seed('rpa_D')
+        self.work()
+        self.assertEqual(self.status(),'ready')
+        self.assertFalse(clock.due(self.db,1,self.t))
+        self.assertEqual(self.db.execute('SELECT started,deadline FROM task_clock').fetchone()[:],
+                         (self.t-2100,self.t+3300))
+        self.work(3300)
+        self.assertTrue(clock.due(self.db,1,self.t+3300))
+        self.assertEqual(self.status(),'expired')
+        self.remote.assert_called_once()
+
+    def test_next_day_repeat_cannot_rearm_blocked_gap_even_before_sweep(self):
+        self.seed('rpa_D',start=self.t-7200,attempts=1)
+        with self.db as db:
+            db.execute("UPDATE gap SET state='blocked'")
+            w.observe_indexed(db,dict(self.x.row,reported_at='2026-12-10 10:00:00'),
+                              self.t+86400,indexed_since=self.x.stamp)
+        self.assertEqual(self.db.execute("SELECT state,attempts FROM gap").fetchone()[:],('blocked',1))
+        self.assertTrue(clock.due(self.db,1,self.t+86400))
+
+    def test_verified_recovery_allows_later_genuine_new_failure(self):
+        self.seed('rpa_D',start=self.t-7200)
+        with self.db as db:
+            for stamp,state in (('2026-12-09 10:15:51','READY'),('2026-12-09 10:15:52','UNKNOWN')):
+                w.observe_indexed(db,dict(self.x.row,reported_at=stamp,state=state),
+                                  self.t+3,indexed_since=self.x.stamp)
+        clock.sweep(self.db,self.t+5)
+        self.assertEqual([r[0] for r in self.db.execute('SELECT state FROM gap ORDER BY id')],
+                         ['recovered','waiting'])
+        self.assertTrue(clock.due(self.db,1,self.t+5))
+        self.assertFalse(clock.due(self.db,2,self.t+5))
 
     def test_daily_cap_includes_first_round_and_new_round_cannot_overrun(self):
         self.seed(start=self.t-86340)
@@ -260,7 +343,7 @@ class Recovery(unittest.TestCase):
         r=dict(req=dict(source=self.source,ref='again',automatic_report_day='2026-12-09'),
                local_started=self.t+1)
         with self.db:
-            self.assertEqual(clock.bind(self.db,1,r,self.t+1),self.t+60)
+            self.assertEqual(clock.bind(self.db,1,r,self.t+1),self.t-86340+clock.LIMIT)
         self.work(61)
         self.assertEqual(self.status(),'manual')
         self.assertTrue(clock.due(self.db,1,self.t+61))
@@ -277,7 +360,7 @@ class Recovery(unittest.TestCase):
         self.remote.assert_not_called()
 
     def test_recovered_before_probe_no_new_order(self):
-        self.seed()
+        self.seed(start=self.t-7200)
         with self.db:
             self.db.execute("update gap set state='recovered'")
         self.work()
@@ -285,7 +368,7 @@ class Recovery(unittest.TestCase):
         self.remote.assert_not_called()
 
     def test_recovered_source_requires_proof_and_uses_existing_outbox_once(self):
-        self.seed('rpa_D')
+        self.seed('rpa_D',start=self.t-7200)
         with self.db:
             self.db.execute("update history set evidence=json_set(evidence,'$.h_owner',1)")
             self.db.execute("update gap set state='recovered'")
@@ -308,7 +391,7 @@ class Recovery(unittest.TestCase):
         self.remote.assert_called_once()
 
     def test_active_dispatch_over_90_minutes_retains_protection(self):
-        self.seed()
+        self.seed(start=self.t-7200)
         with self.db:
             self.db.execute("insert into dispatch values('on',1,'rpa_E','detail','execute','{}',?)",(self.t,))
             self.db.execute("update gap set state='uncertain'")

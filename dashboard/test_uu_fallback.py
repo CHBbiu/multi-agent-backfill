@@ -54,6 +54,53 @@ class Backup(unittest.TestCase):
         u.receiver_status(info)
         self.assertFalse(info['ready'])
 
+    def test_k_display_name_requires_pinned_device_and_unique_match(self):
+        host='SC-202609211911'
+        k=dict(deviceName='rpa_K',deviceId='aeawv46jp4bhyvt6',isOnline=True)
+        legacy=dict(k,deviceName=host)
+        self.assertEqual(u.unique_device(host,[k]),k)
+        self.assertIsNone(u.unique_device(host,[legacy]))
+        for devices in ([k,k],[k,legacy],[dict(k,isOnline=False)],[dict(k,deviceId='other')]):
+            self.assertIsNone(u.unique_device(host,devices))
+        self.assertIsNone(u.unique_device('DESKTOP-EEOIIBE',[k]))
+
+    def test_alias_identity_and_repeated_checks(self):
+        from unittest.mock import patch
+        import hashlib
+        for source,(host,_) in u.HOSTS.items():
+            with self.subTest(source=source), patch.dict(u.DEVICE_DIGESTS,
+                    {source:hashlib.sha256(b'known').hexdigest()}):
+                alias=dict(deviceName=source,deviceId='known',isOnline=True)
+                legacy=dict(alias,deviceName=host)
+                for _ in range(2):
+                    self.assertEqual(u.unique_device(host,[alias]),alias)
+                    self.assertIsNone(u.unique_device(host,[legacy]))
+                    self.assertEqual(u.unique_device(host,[alias,dict(legacy,deviceId='unrelated')]),alias)
+                for other in (source.lower(),source+' ', 'CHB', '主控点电脑2'):
+                    self.assertIsNone(u.unique_device(host,[dict(alias,deviceName=other)]))
+                for devices in ([alias,legacy],[alias,dict(alias,deviceId='other')],
+                                [alias,dict(alias,deviceName='wrong')],[dict(alias,isOnline=False)],
+                                [dict(alias,deviceId='other')],[dict(alias,deviceId='')]):
+                    self.assertIsNone(u.unique_device(host,devices))
+                with patch.dict(u.DEVICE_DIGESTS,{},clear=True):
+                    self.assertIsNone(u.unique_device(host,[alias]))
+        self.assertIsNone(u.unique_device('unregistered',[alias]))
+
+    def test_k_alias_does_not_replace_hostname_check(self):
+        from unittest.mock import Mock
+        p=dict(self.p,req=dict(self.req,source='rpa_K'),receiver='rpa_K_code')
+        proof=dict(self.proof,receiver='rpa_K_code',host='rpa_K')
+        with self.assertRaises(ValueError):
+            u.read_one(dict(deviceName='rpa_K'),p,Mock(return_value=proof))
+        self.assertLess(u.PROBE.index('wrong host'),u.PROBE.index('executor.json'))
+
+    def test_h_receiver_uses_its_own_verified_session_directory(self):
+        base=dict(self.p,req=dict(self.req,source='rpa_H'))
+        for receiver,folder in [('rpa_H','rpa_H'),('rpa_H_DSH',r'rpa_H\deepseek-harness')]:
+            for _ in range(2):
+                self.assertEqual(u.route(dict(base,receiver=receiver)),('DESKTOP-UG3H5KK',folder))
+        self.assertIsNone(u.route(dict(base,receiver='rpa_H_unknown')))
+
     def test_unknown_route_does_not_guess(self):
         for src in ['api','rpa_X','rpa_E','rpa_A']:
             self.assertIsNone(u.route(dict(self.p,req=dict(self.req,source=src))))

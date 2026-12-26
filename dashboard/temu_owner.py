@@ -146,9 +146,10 @@ def instructions(req):
         r"'D:\oversea.data.collector\temu_wis_us_preflight.py' "
         f'--day {day} --until {deadline}\n'
         '仅退出码0且有 WIS_US_LOGIN=identity_verified 才证明登录、店铺、区域已核实。'
-        '检查成功不算回补成功。owner_login_pending 表示需本人处理，password_not_filled 表示紫鸟未填密码，'
-        '出现其中任何一种都禁止再次登录或发码。invalid_credentials 按账号密码错误立即停止本单。'
-        '账号密码明确错误立即停止。缺少已保存的登录信息、需要验证码或滑块时保留官方页面交给本人，'
+        '检查成功不算回补成功。invalid_credentials 按账号密码错误立即停止本单。'
+        'owner_login_pending 或 password_not_filled 并不代表密码错误。核对原档案、授权弹窗和紫鸟自动填充流程，'
+        '本次预检不得重复提交或反复发码。已证实自动登录程序缺陷时按原单返回 collector_defect 和证据，'
+        '在原授权及剩余修复次数内独占修复，保留采集前审批。仅平台确需本人验证时保留官方页面，'
         '按原规则返回真实阻断，不得代过。无权限或资源冲突返回具体原因。'
         '仅在上述检查通过且可以执行时，第一步只回以下完整 JSON，不附说明：'
         +json.dumps(ready,separators=(',',':'))+

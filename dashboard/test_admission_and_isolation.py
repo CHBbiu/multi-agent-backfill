@@ -21,7 +21,7 @@ class IndependentWork(unittest.TestCase):
                    (now-1900,json.dumps(dict(req=req,guard=True,submission_started=True))))
         row=db.execute('select * from dispatch').fetchone()
         d.task_budget.sweep(db,now)
-        with patch.object(d,'local_poll',return_value=None) as submit,patch.object(d,'local_result',return_value=None),patch.object(d,'lookup',return_value={'status':'miss','cases':[]}):
+        with patch.object(d,'local_poll',return_value=None) as submit,patch.object(d,'local_result',return_value=None),patch('solution_memory.lookup',return_value={'status':'miss','cases':[]}):
             d.run_flight(db,None,row,automatic=True)
         submit.assert_not_called()
         saved=json.loads(db.execute('select receipt from dispatch').fetchone()[0])

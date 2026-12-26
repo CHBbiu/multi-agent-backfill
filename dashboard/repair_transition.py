@@ -39,10 +39,10 @@ def repairable_preflight(result):
             for v in (*paths,proof.get('limitation'),proof.get('test'))))
 
 
-def blocked(result):
+def blocked(result, *, slider=False):
     """A simultaneous external block or an ambiguous write takes precedence."""
     return (not isinstance(result,dict) or any(result.get(k) for k in (
-            'original_ref','receipt_only','failure_kind','external_blocker','access_failure',
+            'original_ref','receipt_only','failure_kind','external_blocker',
             'permission_denied','lock_held','process_running','queued','pending_transaction',
             'next_window','waiting_for_lock','pending_export','cooldown','cooldown_until',
             'scheduled_export_pending','export_pending','pending_submission'))
@@ -51,7 +51,47 @@ def blocked(result):
             or result.get('reason_code') in ('queued','waiting_for_retry','cooldown','scheduled_resource_conflict',
                 'permission_denied','desktop_lock_busy','executor_startup','waiting_for_export')
             or executor_policy.credentials(result) or busy(result) or pending_deployment(result)
-            or task_budget.in_flight(result) or h_owner.access_reason(result))
+            or task_budget.in_flight(result)
+            or (not slider and (result.get('access_failure') or h_owner.access_reason(result))))
+
+
+_SLIDER_FAILURE = re.compile(
+    r'(?:滑块|拼图)(?:验证码?|滑块|拖动|[拖托]拽|拖拉|校验|尝试|多次|仍|均|操作|后|[0-9]+次|\s){0,6}'
+    r'(?:失败|[未不]通过|[未不]成功|无法拖|拖不动)'
+    r'|(?:slider|puzzle)(?:[ _-]*(?:drag|verification|captcha|challenge|validation|check)){0,3}'
+    r'[ _-]*(?:fail(?:ed|ure)?|rejected)'
+    r'|(?:无法拖动|无法拖拽|拖拽失败|拖动失败|拖拽不成功|拖动不成功|failed to drag).{0,8}?(?:滑块|拼图|slider|puzzle)',
+    re.I)
+_SLIDER_EXCLUDE = re.compile(
+    r'本人|人工验证|手动验证|真人|扫码|短信|余额不足|服务欠费|未尝试|未触发|未出现|未进行|未拖|'
+    r'上次|前次|此前|历史|仅查|仅复核|排队|等待冷却|冷却中|已通过|已成功|manual.verification|human.verification|'
+    r'no slider|previous attempt|not attempted|sms|otp|(?:滑块|slider)[ _-]?(?:通过|成功|passed|succeeded)',
+    re.I)
+
+
+def slider_failure(req, result):
+    """Only route a live rejected slider attempt to exclusive diagnosis."""
+    if (req.get('phase') not in ('execute','repair') or not isinstance(result,dict)
+            or req.get('source') not in (*h_owner.SOURCES,'rpa_C','rpa_G','rpa_I','rpa_J')
+            or result.get('ref') not in (None,req.get('ref')) or result.get('observation_only')
+            or result.get('access_failure') not in (None,'captcha','login')
+            or result.get('activity') in ('review_only','scheduled_recovery')
+            or result.get('status') not in ('failed','blocked','wait')
+            or result.get('reason_code') in ('no_code_defect','manual_verification','human_verification_required')
+            or not (result.get('started') is False and not result.get('run_id')
+                    or result.get('started') is True and result.get('terminal') is True and result.get('run_id'))
+            or blocked(result,slider=True)):
+        return False
+    # Do not use the ledger, prior receipts, or access_failure=captcha alone.
+    text=' '.join(str(result.get(k) or '') for k in ('reason_code','reason','verification_type'))
+    return (not _SLIDER_EXCLUDE.search(text)
+            and not re.search(h_owner.ACCESS['rate_limit'][1],text,re.I)
+            and (result.get('slider_drag_failed') is True or bool(_SLIDER_FAILURE.search(text))))
+
+
+def slider_delay(result,now):
+    """Retain the normal access cooldown and any longer platform hold."""
+    return max(1800,hold(result,now,1800))
 
 
 def confirmed_code_defect(result):

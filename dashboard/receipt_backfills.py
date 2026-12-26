@@ -28,10 +28,11 @@ SOURCES = {
     'd_root_project_task_db': 'task',
     'd_root_project_voyager_db': 'voyager',
 }
+TTVN_CREATIVE = ('d_root_project_voyager_db', 'ttvn_wis_tiktok_ads_live_room_creative_record')
 # Production rule review, 2026-12-17. Scope the opt-out to the physical source.
 NO_RECEIPT_RULE = frozenset({
     ('d_root_project_mid_db_ecommerce_development', 'alimama_universal_campaign_data'),
-    ('d_root_project_voyager_db', 'ttvn_wis_tiktok_ads_live_room_creative_record'),
+    TTVN_CREATIVE,
     (TARGET_DB, 'xhs_juguang_collection_log'),
 })
 SKIPPED_NO_RULE = '该表未关联收支单，已跳过制单'
@@ -161,6 +162,23 @@ def record_auto(db, gap_id, plan, row, result, now, finance=None):
              sources=getattr(finance, 'sources', SOURCES))
 
 
+def _ttvn_creative_source(row, req, result, plan):
+    """Resolve only the reviewed D job when the completed audit omitted its plan."""
+    database, table = TTVN_CREATIVE
+    job = 'voyage:tiktok_vn_live_video_detail'
+    if (row['source_type'], row['job_code'], row['table_name']) != ('rpa_D', job, table):
+        return None
+    if req.get('source', 'rpa_D') != 'rpa_D':
+        return None
+    for scope in (req.get('scope', {}), result.get('scope', {}), plan):
+        if (not isinstance(scope, dict) or scope.get('job_code', job) != job
+                or scope.get('source_type', 'rpa_D') != 'rpa_D'
+                or scope.get('table', table) not in (table, database + '.' + table)
+                or scope.get('database') not in (None, '', database)):
+            return None
+    return database
+
+
 def owner_plan(row, req, result):
     """Use the owner's routing fields only. Never recheck source data or pick a DB by machine."""
     schema, _, table = row['table_name'].rpartition('.')
@@ -181,6 +199,10 @@ def owner_plan(row, req, result):
         return {}
     plan['table'] = table
     plan.setdefault('database', db_name)
+    if not db_name and plan.get('database') in (None, ''):
+        inferred = _ttvn_creative_source(row, req, result, plan)
+        if inferred:
+            plan['database'] = inferred
     if route:
         plan.setdefault('date_column', route.detail_date)
     return plan

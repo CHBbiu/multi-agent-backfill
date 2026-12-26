@@ -122,7 +122,7 @@ class RemoteRecoveryTests(unittest.TestCase):
                 dispatch.run_flight(db, None, db.execute('SELECT * FROM dispatch').fetchone())
             with (patch.object(dispatch, 'remote_poll', side_effect=[dict(status='uncertain'), None]) as poll,
                   patch.object(dispatch, 'release') as release, patch.object(dispatch, 'latest', return_value=row),
-                  patch.object(dispatch, 'lookup', return_value={'status': 'miss', 'cases': []}),
+                  patch('solution_memory.lookup', return_value={'status': 'miss', 'cases': []}),
                   patch.object(dispatch.time, 'time', return_value=start) as clock):
                 run()
                 saved = json.loads(db.execute('SELECT receipt FROM dispatch').fetchone()[0])
@@ -165,7 +165,7 @@ class RemoteRecoveryTests(unittest.TestCase):
             with (patch.object(dispatch, 'remote_poll', return_value=None) as remote,
                   patch.object(dispatch, 'latest', return_value=row),
                   patch.object(dispatch, 'release') as release,
-                  patch.object(dispatch, 'lookup', return_value={'status': 'miss', 'cases': []}),
+                  patch('solution_memory.lookup', return_value={'status': 'miss', 'cases': []}),
                   patch.object(dispatch.time, 'time', return_value=start + 86400) as clock):
                 dispatch.run_flight(db, None, db.execute('SELECT * FROM dispatch').fetchone())
                 self.assertEqual(db.execute('SELECT state FROM gap').fetchone()[0], 'uncertain')
@@ -234,7 +234,7 @@ class IndexedDispatchTests(unittest.TestCase):
         now = self.now + GRACE + 3
         with (patch.object(dispatch, 'latest', return_value=new),
               patch.object(dispatch, 'held', return_value=True), patch.object(dispatch, 'release') as release,
-              patch.object(dispatch, 'lookup', return_value={'status': 'miss', 'cases': []}),
+              patch('solution_memory.lookup', return_value={'status': 'miss', 'cases': []}),
               patch.object(dispatch, 'remote_poll') as remote,
               patch.object(dispatch.time, 'time', return_value=now)):
             dispatch.run_flight(self.db, None, flight)

@@ -509,7 +509,7 @@ class AutomaticDispatch(unittest.TestCase):
         source_clock = Mock(wraps=datetime)
         source_clock.now.side_effect = lambda tz=None: datetime.fromtimestamp(self.now, tz)
         with (patch.object(dispatch, 'held', side_effect=hold), patch.object(dispatch, 'release'),
-              patch.object(dispatch, 'lookup', return_value={'status':'miss','cases':[]}),
+              patch('solution_memory.lookup', return_value={'status':'miss','cases':[]}),
               patch.object(dispatch, 'query', side_effect=catalog), patch.object(dispatch, 'one', return_value={'n':0}) as count,
               patch.object(agent, 'remote_target', return_value=('rpa_E',{})),
               patch.object(agent, 'StdioLink', return_value=client), patch.object(agent, 'require_online_peer'),
@@ -737,7 +737,7 @@ class AutomaticDispatch(unittest.TestCase):
         req['baseline_reported'] = str(self.reported)
         result = dict(status='completed', started=True, terminal=True, run_id='finished', full_scope_verified=True)
         with (patch.object(dispatch, 'latest', return_value=row), patch.object(dispatch, 'release'),
-              patch.object(dispatch, 'case_payload', return_value=None),
+              patch('solution_memory.case_payload', return_value=None),
               patch.object(dispatch, 'query', return_value=[{'COLUMN_NAME':'shop_id'}, {'COLUMN_NAME':'biz_day'}]),
               patch.object(dispatch, 'one', return_value={'n':11}) as count):
             gap = self.db.execute('SELECT * FROM gap ORDER BY id DESC LIMIT 1').fetchone()
@@ -761,7 +761,7 @@ class AutomaticDispatch(unittest.TestCase):
         ready = dict(self.row, state='READY', rows_count=12, reported_at=self.reported+timedelta(minutes=16))
         with (patch.object(dispatch, 'latest', return_value=ready),
               patch.object(dispatch, 'verify', side_effect=[False, True]),
-              patch.object(dispatch, 'case_payload', return_value=None),
+              patch('solution_memory.case_payload', return_value=None),
               patch.object(dispatch, 'release') as release,
               patch.object(dispatch, 'remote_poll') as remote,
               patch.object(dispatch.time, 'time', return_value=self.now)):
@@ -845,7 +845,7 @@ class AutomaticDispatch(unittest.TestCase):
                       reason='没有启动', evidence='来源调度记录')
         with (patch.object(dispatch, 'latest', return_value=self.row),
               patch.object(dispatch, 'poll_remote_until', return_value=answer),
-              patch.object(dispatch, 'lookup', return_value={'status':'miss','cases':[]}),
+              patch('solution_memory.lookup', return_value={'status':'miss','cases':[]}),
               patch.object(dispatch, 'release') as release,
               patch.object(dispatch.time, 'time', return_value=self.now) as clock):
             dispatch.run_flight(self.db, None, self.db.execute('SELECT * FROM dispatch').fetchone())
@@ -887,8 +887,7 @@ class AutomaticDispatch(unittest.TestCase):
 
         with (patch.object(dispatch, 'poll_remote_until', side_effect=source),
               patch.object(dispatch, 'held', return_value=True), patch.object(dispatch, 'release'),
-              patch.object(dispatch, 'lookup', return_value={'status':'miss','cases':[]}),
-              patch.object(dispatch, 'review_failed_case', return_value={'status':'miss','cases':[]}),
+              patch('solution_memory.lookup', return_value={'status':'miss','cases':[]}),
               patch.object(dispatch, 'query', side_effect=query),
               patch('dashboard.physical_tables', return_value={'detail':['d_root_project_orders']}),
               patch.object(dispatch.subprocess, 'run', return_value=Mock(returncode=0, stdout='{"message_id":"om_test"}')) as send):

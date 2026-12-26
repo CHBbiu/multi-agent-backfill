@@ -6,7 +6,7 @@ import re
 import sys
 from datetime import date
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 import pymysql
 
@@ -69,9 +69,13 @@ def production_history_status(task_id):
 
 
 def run_scope(service, shop, day, request_id, *, timeout=90 * 60, history_status=None):
+    from native_backfill import backfill_end
     if shop != SHOP_CODE or day >= today() or not re.fullmatch(r'[a-f0-9]{32}', request_id):
         raise ValueError('G 机回补范围无效')
-    deadline = monotonic() + min(timeout, 90 * 60)
+    end = backfill_end()
+    deadline = monotonic() + min(timeout, 90 * 60, end - time())
+    if deadline <= monotonic():
+        return REVIEW_EXIT
     period = day.isoformat()
     try:
         task_id = service.enqueue_task(item_name=ITEM, shop_id=shop,
@@ -82,7 +86,7 @@ def run_scope(service, shop, day, request_id, *, timeout=90 * 60, history_status
         return REVIEW_EXIT
     if not task_id:
         return REVIEW_EXIT
-    while monotonic() < deadline:
+    while monotonic() < deadline and time() < end:
         try:
             task = service.repository.get(task_id)
         except Exception:
@@ -97,7 +101,7 @@ def run_scope(service, shop, day, request_id, *, timeout=90 * 60, history_status
                 pass
         if result is not None:
             return result
-        sleep(5)
+        sleep(max(0, min(5, deadline - monotonic(), end - time())))
     return REVIEW_EXIT
 
 

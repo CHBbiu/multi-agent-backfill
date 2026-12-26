@@ -117,6 +117,31 @@ def live_members(db, conn, ids, now, *, latest, original_busy, evidence_required
     return members
 
 
+def _limit_request(db, receipt, now):
+    """Cap the profile operation without starting or shortening the collection clocks."""
+    req = receipt['req']
+    packet = req['profile_recovery']
+    ids = tuple(receipt['members'])
+    if not ids or deferred(db, now) or req.get('_tracking_only'):
+        return False
+    marks = ','.join('?' for _ in ids)
+    bounds = db.execute(f"""SELECT count(*),min(t.deadline),min(t.started+?),min(q.until_at),min(q.first_start+?)
+        FROM eligible_gap g LEFT JOIN task_clock t ON t.gap_id=g.id
+        LEFT JOIN timeout_queue q ON q.gap_id=g.id
+        WHERE g.id IN ({marks}) AND g.source=? AND g.state IN ('waiting','blocked','review')
+            AND g.due<=? AND NOT ({task_budget.admission_blocked('g.id')})""",
+        (task_budget.LIMIT,task_budget.LIMIT,*ids,SOURCE,now,now,now)).fetchone()
+    if bounds[0] != len(ids):
+        return False
+    deadline = min(t for t in (receipt['deadline'], datetime.fromisoformat(packet['expires_at']).timestamp(),
+                               req.get('task_deadline'), req.get('episode_until'), *bounds[1:]) if t is not None)
+    if deadline <= now:
+        return False
+    receipt['deadline'] = deadline
+    packet['expires_at'] = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
+    return True
+
+
 def enqueue(db, conn, gaps, *, latest, original_busy):
     now = time.time()
     members = live_members(db, conn, (g['id'] for g in gaps), now, latest=latest, original_busy=original_busy)
@@ -144,7 +169,7 @@ def enqueue(db, conn, gaps, *, latest, original_busy):
         db.execute('BEGIN IMMEDIATE')
         # The preceding flight may have completed between selection and
         # reservation in this very dispatcher cycle.
-        if deferred(db, time.time()):
+        if not _limit_request(db, receipt, time.time()):
             return
         if h_dispatch_slots.reservations(db, SOURCE):
             return
@@ -207,6 +232,8 @@ def finish(db, conn, flight, receipt, result, now, *, latest, original_busy, rel
                     request_id=receipt.get('request_id'), session=receipt.get('session'))
     with db:
         for gap, _ in members:
+            if task_budget.due(db, gap['id'], time.time()):
+                continue  # A late profile result cannot revive an expired collection.
             if status == 'ready':
                 db.execute("UPDATE gap SET state='waiting',detail=? WHERE id=? AND notified IS NULL AND state IN ('waiting','blocked','review')",
                            ('WIS.VN 共用档案已核验，继续原定向回补', gap['id']))
@@ -242,8 +269,8 @@ def run(db, conn, flight, receipt, *, latest, original_busy, hold, release, remo
         done(receipt['result'])
         return
     if not receipt.get('submission_started'):
-        if deferred(db, now):
-            done(dict(status='obsolete', reason='原档案检查仍在冷却或执行端暂停，取消未发送的检查'))
+        if not _limit_request(db, receipt, now):
+            done(dict(status='obsolete', reason='原档案检查已过期、冷却或暂停，取消未发送的检查'))
             return
         members = live_members(db, conn, receipt['members'], now, latest=latest, original_busy=original_busy)
         if now >= receipt['deadline'] or len({row['table_name'] for _, row in members}) < 2:
@@ -255,12 +282,18 @@ def run(db, conn, flight, receipt, *, latest, original_busy, hold, release, remo
         gap, row = members[0]
         if not hold(conn, gap, row, flight['id'], PHASE):
             return
+        if not _limit_request(db, receipt, time.time()):
+            done(dict(status='obsolete', reason='登记占位后检查条件已变化，原请求未发送'))
+            return
         receipt.update(guard=True, submission_started=True)
         save(receipt)
 
+    now = time.time()
     if now >= receipt['deadline']+RECHECK:
         done(dict(status='uncertain', reason='未收到可核验的档案恢复终态，今天保留原请求不重开'))
         return
+    if not (receipt.get('request_id') or receipt.get('session')) and not _limit_request(db, receipt, now):
+        return  # A lost acknowledgement does not permit a fresh launch past the cutoff.
     try:
         result = remote_poll(req, receipt, save)
     except (AgentError, OSError, TimeoutError):

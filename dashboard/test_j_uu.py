@@ -46,7 +46,7 @@ class Fallback(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.out=Path(self.temp.name)
         for ctx in (patch.object(fallback,'OUT',self.out),
-                    patch.object(dispatch,'held',return_value=True),patch.object(dispatch,'lookup',return_value={'status':'miss','cases':[]}),
+                    patch.object(dispatch,'held',return_value=True),patch('solution_memory.lookup',return_value={'status':'miss','cases':[]}),
                     patch.object(dispatch,'overlaps_original_delivery',return_value=False),
                     patch.object(dispatch,'plan_ok',return_value=True)):
             ctx.start()
@@ -203,6 +203,19 @@ class Fallback(unittest.TestCase):
         self.assertEqual(result['status'],'failed')
         self.assertTrue(dispatch.executor_policy.credentials(result))
         self.assertTrue(result['started'])
+
+    def test_j_target_uses_verified_alias_and_terminal_check(self):
+        import hashlib, uu_fallback
+        device=dict(deviceName='rpa_J',deviceId='j-id',isOnline=True)
+        with patch.dict(uu_fallback.DEVICE_DIGESTS,{'rpa_J':hashlib.sha256(b'j-id').hexdigest()}), \
+                patch.object(task,'device_inventory',return_value=[device]), \
+                patch.object(task,'run_command',return_value=Mock(returncode=0,stdout='{"success":true}')) as probe:
+            self.assertEqual(task.target(),device)
+            self.assertEqual(probe.call_count,1)
+            device['deviceId']='wrong'
+            with self.assertRaises(RuntimeError):
+                task.target()
+            self.assertEqual(probe.call_count,1)
 
     def test_no_production_on_nonmatching_host_and_no_device(self):
         row,req=setup_case(self.db,'execute')

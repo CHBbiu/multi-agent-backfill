@@ -4,6 +4,8 @@ import re
 
 from repair_policy import SOURCE_RULE, repair_deferred
 from receipt_plan import FINANCE_SCOPE, date_hint
+from routes import VIP
+from h_dispatch_slots import D_CHAT
 
 
 SOURCES = ('rpa_H', 'rpa_D', 'rpa_K')
@@ -17,7 +19,7 @@ ACCOUNT_RULES = {
 }
 
 ACCESS = {
-    'captcha': ('验证码或滑块未通过', r'captcha|verification_required|manual_verification|risk_control_retry_window|'
+    'captcha': ('验证码或滑块未通过', r'captcha|slider_drag_failed|verification_required|manual_verification|risk_control_retry_window|'
                 r'collect_failed_risk_control|x5sec|滑块|验证码|本人验证|人工验证|手动验证'),
     'login': ('平台登录失效或未通过', r'login[ ._-]?(required|expired|rejected|timeout|failed|invalid)|needs_login|'
               r'(?:local_)?auth_required|session_invalid|cookie_expired|登录态.{0,4}(失效|过期)|'
@@ -70,6 +72,8 @@ def budget(row, previous, attempts, repairs):
 def phase(remaining, previous):
     if previous.get('h_round_final'):
         return None
+    if (previous.get('slider_repair') or previous.get('vip_slider_repair')) and remaining['repairs']:
+        return 'repair'
     if remaining['ordinary'] and previous.get('access_failure'):
         return 'execute'
     if remaining['repairs'] and (not remaining['ordinary'] or previous.get('confirmed_defect')
@@ -194,13 +198,39 @@ def vn_finance_archive(req):
             and scope.get('ledger_id') in ids)
 
 
+def vip_finance(req):
+    scope = req.get('scope') or {}
+    return (req.get('source') == VIP.source and scope.get('job_code') == VIP.task
+            and str(scope.get('table')).split('.')[-1] == VIP.table)
+
+
+def login_policy(req):
+    scope = req.get('scope', {})
+    if vip_finance(req):
+        return ('唯品会营销财务明细滑块失败按代码缺陷转原单独占排查，普通单注明滑块和 access_failure=captcha。'
+                '修复单先查官方登录入口、会话恢复、验证页面识别及验证后续采，证实具体程序问题才改码。'
+                '仅本人可验证时保留现场，说明账号对应窗口和操作，不虚报修改。账号密码不符立即停止，不试密码。'
+                '其他验证码、登录失效、限流按原规则处理。')
+    target = (scope.get('job_code'), scope.get('table','').split('.')[-1], str(scope.get('account_id')))
+    if req['source']=='rpa_D' and target in {
+        ('voyage:amazon_uk_ad_spend','amazon_uk_ad_spend_record','-7'),
+        ('voyage:temu_product_sales_management','temu_product_sales_management_detail_record','-8'),
+    }:
+        return ('平台明确账号或密码错误立即停止该账号本单，不重试、不改凭据、不为此改码。'
+                '其他登录异常先用原店铺已配置的官方自动登录、填充、验证和授权流程，核对店铺与区域。'
+                '检查登录入口的等待、填充、页面识别和会话恢复。查实可修复的程序缺陷按本单剩余次数转独占修复，'
+                '普通单按 collector_defect 附缺陷证据，不把程序缺陷当作只能本人登录。'
+                '不得绕过验证、反复发码或规避平台限流。官方自动流程仍受平台阻断才按实际原因记次。')
+    return '实际滑块拖拽失败转原单独占排查。普通验证码、登录失效、平台限流不据此改代码。'
+
+
 def instruction(req):
     # Keep full history on the controller. Never forward an obsolete candidate,
     # its instructions or the previous turn's approval requirements.
     machine = req['source'][-1] + ' 机'
     finance_scope = FINANCE_SCOPE + date_hint(req.get('scope',{}).get('table'))
     data = {key:req[key] for key in ('ref','phase','h_parallel','verified_wis_vn_profile','scope','source','period_type','reason','baseline_reported',
-            'automatic_report_day','shared_solutions','h_owner','original_ref','original_session') if key in req}
+            'automatic_report_day','h_owner','original_ref','original_session') if key in req}
     prior = req.get('last_receipt') or req.get('previous',{}).get('result') or {}
     data['last'] = {key:prior[key] for key in ('ref','run_id','status','reason_code','change_id') if key in prior}
     data['last']['reason'] = str(prior.get('reason') or '')[:500]
@@ -247,7 +277,7 @@ def instruction(req):
                  if req.get('temu_owner') else
                  f'{machine}自主处理本次采集，直接执行，无需主控批准。无需先交执行方案、缺陷证明、文件清单、测试或回退报告。')
         action = start + (
-            '仅在本机按项目说明和现有权限处理，自行参考适用的共享案例。'
+            '仅在本机按项目说明和现有权限处理。'
             '主控已为本次 ref 占位。先核对真实生产入口、原任务及在途作业，按 ref 去重。已启动只跟踪。'
             '仅处理 scope 指定表、店铺及业务期间，允许同店同表原自然窗口。'
             f"{ACCOUNT_RULES[req['source']]}身份、业务范围或并行隔离不能确认时不启动，返回 wait 和原因。"
@@ -256,11 +286,12 @@ def instruction(req):
             'h_owner 是剩余次数，单次派单最多一轮修复和一次定向回补。普通回补消耗 ordinary 一次，'
             '修复后回补仅消耗 repairs 一轮。次数为零的操作禁止执行，禁止自行连跑。'
             'repair_paused=true 时禁止为该故障改代码。只剩修复次数时，禁止再跑未修改的普通回补。'
-            '仅当 repairs 有余量且确认为代码缺陷，才自行备份必要源码、修复、测试，通过后待空闲持原锁上线。'
+            '仅当 phase=repair、repairs 有余量且确认为代码缺陷，才自行备份必要源码、修复、测试，通过后待空闲持原锁上线。'
             '本地执行，不上传，不改其他业务、账号、调度和凭据。明确失败且进程结束后只恢复本次改动。'
             '状态不明、存在冲突或可能仍在运行时返回 uncertain，不覆盖、不重跑。'
-            '使用已授权的官方登录。禁止自动解验证码、模拟滑块或绕过验证。验证码、登录失效、平台限流不改代码。'
-            '本次实际遇到这三类阻断立即结束，分别附 access_failure=captcha、login、rate_limit 及原因。'
+            '使用已授权的官方登录。禁止自动解验证码、模拟滑块或绕过验证。'
+            f'{login_policy(req)}'
+            '本次实际仍受验证码、登录失效、平台限流阻断时立即结束，分别附 access_failure=captcha、login、rate_limit 及原因。'
             '作业未启动也计一次失败，返回 blocked、started=false；已结束如实报 failed 和作业号。'
             '有明确限流解除时间附带时区的 until。禁止循环等待或重复提交。仅查看旧记录、等待锁或冷却不计次，'
             '返回 wait、observation_only=true、started=false 和原因，不填 access_failure。'
@@ -270,9 +301,17 @@ def instruction(req):
             '同一业务键如已由其他作业补齐，只报告经核对的原作业记录，不得再次执行。'
             '按原项目说明自行决定实现。完成后仅回报实际结果，别停在准备阶段。')
         if req['source']=='rpa_D' and req['phase'] in ('execute','repair'):
-            action += ('当前可用就立即取原锁执行。已在使用同一资源的定时采集优先，禁止抢占。'
-                       '不预判未来排期，不以无法保证全程空闲、同机其他资源繁忙为由退出。'
-                       '同一台账或同表同账号同业务期间的任务已排队、在途或结果未明时只追踪原单，禁止另起任务。'
+            if req['scope'].get('job_code')=='voyage:tiktok_us_target_invitation':
+                action += ('美区邀约实时回补须通过全程时间预检才算当前可用。按最近实测保守估算列表、边界补页、'
+                           '全部详情、写入、核验、上报和释放原锁的总耗时，含安全余量至少连续 2100 秒，'
+                           '余量只计一次。这是启动门槛，不是执行上限。按本轮截止、上报日和洛杉矶业务日结束、'
+                           '同档案或其他共享资源的下次实际冲突取最早限制。--check 和持原锁启动采集前均要重算，'
+                           '不能只看 ready。时间不足或无法核实就不启动，返回实际剩余秒数、所需秒数和依据，'
+                           '资源冲突附 next_window，到点复查。只读核验已有回执不受实时采集门槛限制。')
+            else:
+                action += ('当前可用就立即取原锁执行。已在使用同一资源的定时采集优先，禁止抢占。'
+                           '不预判未来排期，不以无法保证全程空闲、同机其他资源繁忙为由退出。')
+            action += ('同一台账或同表同账号同业务期间的任务已排队、在途或结果未明时只追踪原单，禁止另起任务。'
                        '90 分钟是本轮整单上限，核查、等待、重试和修复共用。不能直接当作每单所需的空档。'
                        '先核对本单原入口能否按既有有效凭据完成核验，或采用已支持的定向入口。'
                        '不缩短原超时、不强行拆单。按实际占用从取锁到释放原锁，保留本单清理时间。'
@@ -298,8 +337,10 @@ def instruction(req):
                        '实际登录失效、验证码和限流仍报 access_failure；已启动的按真实作业计次。结果不明不得重试。')
         if (req['source']=='rpa_D' and req['phase']=='repair' and
                 req.get('previous',{}).get('d_collection') in ('vn_background','us_background')):
-            action += ('本单由后台采集转入原单独占修复。继续使用已部署的 scripts.d_live_backfill 或 '
-                       'scripts.d_invitation_backfill 对应单日入口，不改用普通桌面任务。'
+            module = ('scripts.d_chat_backfill' if req['scope'].get('job_code')==D_CHAT else
+                      'scripts.d_invitation_backfill' if req['previous']['d_collection']=='us_background'
+                      else 'scripts.d_live_backfill')
+            action += (f'本单由后台采集转入原单独占修复。继续使用已部署的 {module} 对应单日入口，不改用普通桌面任务。'
                        '若确认原锁持有期间无可靠耗时上限，核实采集、写入、核验、上报、最后清理的各阶段，'
                        '对本单自有页关闭和网络调用设有界截止时间。验证清理无响应、正常、重复运行，'
                        '不得中止其他作业或在子任务仍运行时释放保护。写入状态不明时只追查，禁止重放。'
@@ -345,6 +386,14 @@ def instruction(req):
                                    '仅附加已运行的档案，持原档案独占锁，只操作本次独立后台连接、自有目标页和独立产物目录。'
                                    '禁止占用桌面、前台操作、切换档案、修改共享下载策略或改用普通入口。'
                                    '若后台入口缺失或无法证明隔离，立即让行。')
+                    elif mode=='us_background' and req['scope'].get('job_code')==D_CHAT:
+                        action += ('美区达人聊天仅限单日 scripts.d_chat_backfill。传 --ref、--ledger-id、--job-code、'
+                                   '--business-day，严格使用原单范围。--not-after 取原单和各项限制的最早截止时间。'
+                                   '先加 --check 只读预检，只有 ready 才按原参数去掉 --check 执行一次。'
+                                   '限定洛杉矶已结束业务日，持原档案锁，只附加已就绪的同店档案。'
+                                   '独立连接、自有后台页、独立产物目录。禁止启动或切换档案、改变共享下载、'
+                                   '操作桌面、发送消息或回退到前台。逐页核实范围、去重和上报，禁止删除已有记录。'
+                                   '整批或无法隔离时不启动，不得拆单。')
                     elif mode=='us_background':
                         action += ('美区邀约只用项目 .venv 的 python -B -m scripts.d_invitation_backfill，'
                                    '传 --ref、--ledger-id、--job-code、--business-day，严格按本单 ref 和 scope 取值。'

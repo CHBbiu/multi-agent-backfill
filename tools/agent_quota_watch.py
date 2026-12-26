@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 from threading import Thread
-from time import monotonic
+from time import monotonic, sleep, time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 
@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROBE = Path(__file__).with_name('agent_quota_probe.ps1')
 LOCAL_CONFIG = ROOT / 'config' / 'local'
 RUNTIME = ROOT / 'dashboard' / 'runtime' / 'agent-quota-watch'
+CLOSE_QUEUE = RUNTIME / 'pending-terminal-close'
 BEIJING = timezone(timedelta(hours=8), 'Asia/Shanghai')
 THRESHOLD = 10
 TASK_NAME = 'RPA-Agent-Quota-Watch'
@@ -62,6 +63,113 @@ def device_inventory(exe):
     return payload['data']['items']
 
 
+def _terminal_list(prefix, host):
+    """Only a complete inventory for the requested device can prove absence."""
+    result = run_command(prefix + ['ls', '--json'], timeout=35)
+    if result.returncode:
+        raise RuntimeError(f'UU list exit {result.returncode}')
+    payload = json.loads(result.stdout)
+    data = payload['data']
+    items = data['items']
+    if (payload['success'] is not True or not isinstance(items, list)
+            or type(data['total']) is not int or data['total'] != len(items)):
+        raise ValueError('incomplete UU list')
+    found = {}
+    for row in items:
+        name = row['name']
+        if (not isinstance(name, str) or not name or name in found
+                or str(row['deviceId']) != prefix[3] or row['deviceName'] != host):
+            raise ValueError('invalid UU terminal identity')
+        found[name] = row
+    return found
+
+
+def _save_close(path, record):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(record), encoding='utf-8')
+        os.replace(tmp, path)
+    except OSError:
+        # Still try the actual close and inventory when local storage is unavailable.
+        logging.exception('Cannot persist UU close for %s', path.name)
+
+
+def close_terminal(exe, device, session, *, pending=None):
+    """Close only our random session. On uncertain transport, re-list before retrying."""
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*[0-9a-f]{12}', session):
+        raise ValueError('unexpected UU session name')
+    host = device['deviceName']
+    prefix = [exe, 'term', '-d', str(device['deviceId'])]
+    path = CLOSE_QUEUE / (session + '.json')
+    record = pending or dict(deviceId=prefix[3], deviceName=host, session=session)
+    # A killed worker must leave a recoverable record. The sweeper skips live closes.
+    record['retryAfter'] = time() + 210
+    _save_close(path, record)
+    kill = pending is None
+    attempts = 0
+    for poll in range(3):
+        if poll:
+            sleep(2 ** poll)
+        if kill:
+            attempts += 1
+            try:
+                reply = run_command(prefix + ['kill', session, '--json'], timeout=35)
+                if reply.returncode:
+                    logging.warning('UU close exit %s %s %s', reply.returncode, host, session)
+            except (OSError, subprocess.TimeoutExpired):
+                logging.warning('UU close response unavailable %s %s', host, session)
+        kill = False
+        try:
+            rows = _terminal_list(prefix, host)
+        except (OSError, subprocess.TimeoutExpired, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            logging.warning('UU close check unavailable %s %s %s', host, session, type(exc).__name__)
+            continue
+        if session not in rows:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logging.exception('Cannot retire UU close record %s', path.name)
+            logging.info('UU terminal confirmed absent %s %s', host, session)
+            return True
+        row = rows[session]
+        created = row.get('createdAt')
+        if (row.get('shell') != 'powershell' or not created
+                or created != record.get('createdAt', created)):
+            logging.error('UU session identity changed, not closing %s %s', host, session)
+            break
+        if 'createdAt' not in record:
+            record['createdAt'] = created
+            _save_close(path, record)
+        if attempts >= 2:
+            break
+        kill = True
+    record['retryAfter'] = time()
+    _save_close(path, record)
+    logging.warning('UU terminal close still pending %s %s', host, session)
+    return False
+
+
+def retry_terminal_closes(exe, devices):
+    """Reconcile one outstanding close per tick, even if no business jobs are due."""
+    due = []
+    for path in CLOSE_QUEUE.glob('*.json'):
+        try:
+            record = json_file(path)
+            if record['retryAfter'] > time():
+                continue
+            matches = [d for d in devices if str(d['deviceId']) == record['deviceId']
+                       and d['deviceName'] == record['deviceName'] and d['isOnline'] is True]
+            if len(matches) != 1 or record['session'] != path.stem:
+                continue
+            due.append((record['retryAfter'], path.stem, matches[0], record))
+        except (OSError, ValueError, KeyError, TypeError):
+            logging.exception('Invalid UU close record %s', path.name)
+    if due:
+        _, session, device, record = min(due)
+        close_terminal(exe, device, session, pending=record)
+
+
 def terminal_json(exe, device, code, arguments='', timeout=80, *, keep_pending=False, session_prefix='quota-watch-',
                   paced_frames=False):
     """Send a fixed probe through a short-lived, named UU PowerShell terminal."""
@@ -69,6 +177,8 @@ def terminal_json(exe, device, code, arguments='', timeout=80, *, keep_pending=F
 
     nonce = uuid4().hex[:12]
     session = session_prefix + nonce
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', session):
+        raise ValueError('unsafe UU session name')
     prefix = [exe, 'term', '-d', str(device['deviceId'])]
     argv = prefix + ['new', session, '--shell', 'powershell']
     chunks = Queue()
@@ -133,29 +243,28 @@ def terminal_json(exe, device, code, arguments='', timeout=80, *, keep_pending=F
         except OSError:
             logging.warning('Could not close local UU client %s', session)
         finally:
-            try:
-                if keep_pending and sent and not received:
-                    logging.warning('UU reply not confirmed, preserving remote session %s',session)
-                else:
-                    run_command(prefix + ['kill', session], timeout=18 if paced_frames else 5)
-            except (OSError, subprocess.TimeoutExpired):
-                logging.warning('Could not close UU terminal %s', session)
+            if keep_pending and sent and not received:
+                logging.warning('UU reply not confirmed, preserving remote session %s', session)
+            # Preserve J's original execution receipt even when cleanup must continue.
+            elif not close_terminal(exe, device, session) and not (keep_pending and received):
+                raise RuntimeError(f'UU terminal closure unconfirmed: {session}')
 
 
 def check_device(exe, name, executor, inventory):
-    matches = [item for item in inventory if item.get('deviceName', '').casefold() == name.casefold()]
-    if len(matches) != 1:
+    from dashboard.uu_fallback import unique_device
+    device = unique_device(name, inventory, require_online=False)
+    if device is None:
         return {'error': 'device_mapping_unavailable'}
-    if not matches[0].get('isOnline'):
+    if device.get('isOnline') is not True:
         return {'error': 'device_offline'}
     arguments = f"-ExpectedHost '{name}' -CodexExecutor '{executor}'"
     try:
         code = PROBE.read_text(encoding='utf-8-sig')
         try:
-            return terminal_json(exe, matches[0], code, arguments)
+            return terminal_json(exe, device, code, arguments)
         except TimeoutError:
             logging.warning('Retrying the quota check after a UU timeout on %s', name)
-            return terminal_json(exe, matches[0], code, arguments)
+            return terminal_json(exe, device, code, arguments)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         return {'error': 'remote_probe_failed', 'detail': type(exc).__name__}
 
@@ -300,4 +409,5 @@ def main():
 
 
 if __name__ == '__main__':
+    sys.path.insert(0, str(ROOT))
     sys.exit(main())

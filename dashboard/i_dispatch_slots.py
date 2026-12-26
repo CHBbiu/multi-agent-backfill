@@ -16,6 +16,11 @@ GROUPS = {
                                                 'ud_zhihuitou_account_daily_water_batch')),
     'xhs-juguang-account-flow': ('xhs', ('xhs_juguang_account_flow_daily', 'xhs_juguang_collection_log')),
     'xhs-pgy-order': ('xhs', ('xhs_pgy_order_batch', 'xhs_pgy_order_detail')),
+    # Legacy after-sale collector that predates the slot metadata.  Keeping it
+    # classified avoids treating every old I tracker as an unknown machine-wide
+    # writer while preserving same-account and same-browser protection.
+    'five_rpa.xhs_aftersale.hexi': ('xhs', ('xhs_platform_after_sales_order_detail',
+                                            'xhs_platform_after_sales_order_batch')),
 }
 
 
@@ -95,6 +100,24 @@ def peer_scope(peer, req, *, tracking=False):
     if peer['scope'] != scope['table'].split('.')[-1].lower():
         return None
     return peer['id'], scope['job_code'], scope['table']
+
+
+def peer_scope_decision(peer, req, *, tracking=False):
+    """Explain an I-seat rejection while keeping ``peer_scope`` fail-closed."""
+    blocker_ref = peer['id']
+    try:
+        old = json.loads(peer['receipt']).get('req') or {}
+    except (TypeError, ValueError):
+        return {'kind': 'unknown', 'reason_code': 'invalid_peer_receipt',
+                'blocker_ref': blocker_ref}
+    if not group((old.get('scope') or {}).get('job_code'), (old.get('scope') or {}).get('table')):
+        return {'kind': 'unknown', 'reason_code': 'unclassified_route',
+                'blocker_ref': blocker_ref}
+    if peer_scope(peer, req, tracking=tracking) is not None:
+        return {'kind': 'different', 'reason_code': 'verified_slot_isolation',
+                'blocker_ref': blocker_ref}
+    return {'kind': 'same', 'reason_code': 'slot_conflict',
+            'blocker_ref': blocker_ref}
 
 
 def choose(db, req):

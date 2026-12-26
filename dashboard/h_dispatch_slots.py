@@ -78,7 +78,11 @@ SOURCES = (*BY_SOURCE, *cg_slots.SOURCES)
 
 # Explicitly opt in only after the D collector has been deployed and tested.
 # The route is re-derived from the job, account and table at every admission.
-D_ISOLATED = frozenset({
+D_CHAT = 'voyage:tiktok_us_creator_chat'
+D_NEW_LIVE = frozenset({'voyage:tiktok_vn_live_dashboard_product_performance',
+                        'voyage:tiktok_vn_live_dashboard_audience_profile'})
+D_SINGLE_DAY_BG = D_NEW_LIVE | {D_CHAT}
+D_ISOLATED = D_SINGLE_DAY_BG | frozenset({
     'voyage:tiktok_vn_live_video_detail',
     'voyage:tiktok_us_target_invitation',
     'voyage:shopee_vn_affiliate_orders',
@@ -107,6 +111,8 @@ D_PATHS = {
     'voyage:tiktok_vn_live_video_detail': (D_VN_ADS,'ads_desktop'),
     **{f'voyage:tiktok_vn_live_dashboard_{name}': (D_VN_SELLER,'vn_background')
        for name in ('key_metrics','traffic_source','5min_trend')},
+    **{job: (D_VN_SELLER,'vn_background') for job in D_NEW_LIVE},
+    D_CHAT: (D_US_SELLER,'us_background'),
     # Finance downloads and partner exports are not verified background routes.
     'voyage:tiktok_vn_finance_transactions': (D_VN_SELLER,'vn_desktop'),
     'five_rpa:tiktok_creator': (('-2','WIS.VN'),'vn_desktop'),
@@ -132,6 +138,37 @@ D_RESOURCES = {
 }
 
 D_ARCHIVE_JOBS = frozenset({'voyage:shopee_vn_affiliate_orders','voyage:shopee_vn_return_refund'})
+
+
+def peer_scope_decision(peer, req, *, tracking=False):
+    """Explain a slot rejection without changing the fail-closed peer_scope.
+
+    The dispatcher still calls ``peer_scope`` today.  This helper gives the
+    admission audit a stable reason and keeps unknown legacy sessions from
+    being treated as isolated.
+    """
+    blocker_ref = peer['id']
+    try:
+        receipt = json.loads(peer['receipt'])
+    except (TypeError, ValueError):
+        return {'kind': 'unknown', 'reason_code': 'invalid_peer_receipt',
+                'blocker_ref': blocker_ref}
+    other = receipt.get('req') or {}
+    left, right = family(other), family(req)
+    if not left or not right:
+        return {'kind': 'unknown', 'reason_code': 'unclassified_route',
+                'blocker_ref': blocker_ref}
+    if not other.get('h_parallel') or not req.get('h_parallel'):
+        return {'kind': 'unknown', 'reason_code': 'parallel_contract_missing',
+                'blocker_ref': blocker_ref}
+    if receipt.get('audit_needed') or receipt.get('audit'):
+        return {'kind': 'same', 'reason_code': 'audit_hold',
+                'blocker_ref': blocker_ref}
+    if peer_scope(peer, req, tracking=tracking) is not None:
+        return {'kind': 'different', 'reason_code': 'verified_slot_isolation',
+                'blocker_ref': blocker_ref}
+    return {'kind': 'same', 'reason_code': 'slot_conflict',
+            'blocker_ref': blocker_ref}
 
 
 def archive_candidate(req):
@@ -162,6 +199,10 @@ def d_mode(req):
     if (req.get('shopee_batch') and req['scope']['job_code']==D_SETTLEMENT
             and (str(req['scope'].get('account_id')),req['scope'].get('account_name'))==D_VN_SHOPEE):
         return 'shopee_desktop'
+    # A single-day worker cannot consume a range or inherit an old exclusive grant.
+    if req['scope'].get('job_code') in D_SINGLE_DAY_BG and any(req.get(k) for k in
+            ('d_batch','shopee_batch','paired_batch','range_batch','window_review')):
+        return None
     mode=d_route(req['scope'])
     if req.get('d_archive_only') is True:
         return 'shopee_archive' if mode=='shopee_desktop' and archive_candidate(req) else None

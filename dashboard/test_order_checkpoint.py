@@ -75,10 +75,13 @@ class PartialRange(unittest.TestCase):
                 self.release.assert_not_called()
                 self.assertFalse(self.db.execute('SELECT 1 FROM history').fetchone())
 
-    def test_resume_only_the_original_pending_set_after_checkpoint_verification(self):
+    def test_checkpoint_does_not_authorize_another_90_minutes(self):
         self.run_packet()
         self.clock.return_value=self.x.now=self.end+1900
         rows=tq.candidates(self.db,'rpa_C',self.x.now)
+        self.assertEqual(rows,[])
+        # Even a complete answer from an older dispatcher cannot undo expiry.
+        rows=self.db.execute('SELECT g.*,q.until_at FROM gap g JOIN timeout_queue q ON q.gap_id=g.id ORDER BY g.id').fetchall()
         self.assertEqual(len(rows),14)
         probe=tq.packet(rows,self.db,self.x.now)['req']
         check=probe['timeout_check']
@@ -93,15 +96,7 @@ class PartialRange(unittest.TestCase):
         wrong=dict(reply,order_checkpoint=dict(reply['order_checkpoint'],pending_order_count=6703))
         self.assertFalse(tq.reopen(self.db,rows,probe,wrong,self.x.now))
         self.assertFalse(tq.reopen(self.db,rows[1:],probe,reply,self.x.now))
-        self.assertTrue(tq.reopen(self.db,rows,probe,reply,self.x.now))
-        valid=self.db.execute('SELECT evidence FROM timeout_queue WHERE gap_id=5').fetchone()[0]
-        with self.db:
-            self.db.execute('UPDATE timeout_queue SET evidence=NULL WHERE gap_id=5')
+        self.assertTrue(tq.proved(probe,reply))
+        self.assertFalse(tq.reopen(self.db,rows,probe,reply,self.x.now))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM task_clock WHERE deadline=?",(self.end,)).fetchone()[0],14)
         self.assertFalse(self.x.dispatch())
-        with self.db:
-            self.db.execute('UPDATE timeout_queue SET evidence=? WHERE gap_id=5',(valid,))
-        new,=self.x.dispatch()
-        self.assertEqual(len(new['range_batch']['members']),14)
-        message=unknown_agent.remote_instruction(new)
-        self.assertIn('6704',message)
-        self.assertIn('禁止从头',message)

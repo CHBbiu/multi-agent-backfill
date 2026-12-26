@@ -21,7 +21,7 @@ class ManualTracking(unittest.TestCase):
         self.save=self.enterContext(patch.object(queue,'update_job'))
         self.evidence=self.enterContext(patch.object(queue,'evidence',return_value=(None,0)))
         self.scope=self.enterContext(patch.object(queue,'checked_scope',side_effect=AssertionError('re-submitted')))
-        self.review=self.enterContext(patch.object(self.checks,'review_failure',side_effect=AssertionError('new AI turn')))
+        self.review=self.enterContext(patch('solution_memory.lookup',side_effect=AssertionError('new AI turn')))
 
     def marker(self):
         self.assertTrue(self.sql.called)

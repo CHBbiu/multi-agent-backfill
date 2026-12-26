@@ -60,7 +60,7 @@ class IReceiverRouting(unittest.TestCase):
         checks = agent_check.AgentChecks(self.config.parent / 'checks.sqlite3')
         with (patch.object(agent_check, 'linked', side_effect=link) as connect,
               patch.object(agent_check, 'require_online_peer'),
-              patch.object(agent_check, 'case_context', return_value={'cases': []})):
+              patch('solution_memory.lookup',side_effect=AssertionError('ordinary case lookup'))):
             job = checks.create('rpa_I', 'sample', '2026-12-10', ['sample'])
             self.assertEqual(job['receiver'], 'rpa-I-project')
             client.tool.return_value = {'result': {'status': 'running'}}

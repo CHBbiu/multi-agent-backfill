@@ -16,7 +16,7 @@ from pymysqlreplication import BinLogStreamReader
 from pymysqlreplication.event import HeartbeatLogEvent, RotateEvent, XidEvent
 from pymysqlreplication.row_event import DeleteRowsEvent, UpdateRowsEvent, WriteRowsEvent
 
-from routes import collection_excluded
+from routes import collection_excluded, moxue_live_retired
 from storage import BEIJING, LEDGER_COLUMNS, TASK_DB, connect, one, query
 
 ROOT = Path(__file__).resolve().parent
@@ -91,6 +91,21 @@ def open_state(path):
             id TEXT PRIMARY KEY, gap_id INTEGER NOT NULL, phase TEXT NOT NULL,
             evidence TEXT NOT NULL, ended REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS gap_history_latest ON history(gap_id,ended DESC);
+        CREATE TABLE IF NOT EXISTS admission_event (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            gap_id INTEGER NOT NULL,
+            ref TEXT NOT NULL DEFAULT '',
+            attempt INTEGER NOT NULL DEFAULT 0,
+            stage TEXT NOT NULL,
+            outcome TEXT NOT NULL DEFAULT '',
+            reason_code TEXT NOT NULL DEFAULT '',
+            blocker_ref TEXT NOT NULL DEFAULT '',
+            evidence TEXT NOT NULL DEFAULT '{}',
+            next_probe REAL,
+            created REAL NOT NULL,
+            UNIQUE(gap_id,ref,attempt,stage));
+        CREATE INDEX IF NOT EXISTS admission_event_gap ON admission_event(gap_id,created);
+        CREATE INDEX IF NOT EXISTS admission_event_ref ON admission_event(ref,created);
         CREATE TABLE IF NOT EXISTS wis_vn_profile_event (
             ref TEXT PRIMARY KEY, ended REAL NOT NULL, status TEXT NOT NULL,
             retry_at REAL NOT NULL, receipt TEXT NOT NULL);
@@ -133,7 +148,7 @@ def open_state(path):
     # Only the latter reports a daily gap. Keep raw observations in gap.
     if any(rule not in view for rule in ('automatic_source_pause', 'automatic_table_pause',
             '[team_fee_noon_no_collect]', 'collection_complete_attribution_pending',
-            'voyage:tiktok_vn_live_dashboard_5min_trend')):
+            'voyage:tiktok_vn_live_dashboard_5min_trend', 'pdd_moxue_official')):
         with db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('DROP VIEW eligible_gap')
@@ -141,6 +156,14 @@ def open_state(path):
                 WHERE NOT EXISTS (SELECT 1 FROM automatic_source_pause p WHERE p.source=g.source)
                   AND NOT EXISTS (SELECT 1 FROM automatic_table_pause p WHERE p.source=g.source
                     AND g.tbl IN (p.table_name,p.database_name||'.'||p.table_name))
+                  AND NOT (g.source='rpa_C'
+                    AND g.tbl IN ('pdd_shop_live_daily_data','d_root_project_new_brand_db.pdd_shop_live_daily_data')
+                    AND (trim(COALESCE(json_extract(g.payload,'$.account_name'),'')) IN
+                           ('pdd_moxue_official','拼多多墨雪官方旗舰店','墨雪官方旗舰店')
+                      OR substr(rtrim(COALESCE(json_extract(g.payload,'$.account_name'),'')),
+                                -length('[pdd_moxue_official]'))='[pdd_moxue_official]'
+                      OR (trim(COALESCE(json_extract(g.payload,'$.account_name'),''))=''
+                          AND COALESCE(json_extract(g.payload,'$.job_code'),'')='pdd_daily.48fa3a6f9d150d1c6eb4')))
                   AND NOT (g.source='rpa_D'
                     AND g.tbl IN ('ttvn_wis_tiktok_shop_live_dashboard_5min_trend_record',
                         'd_root_project_voyager_db.ttvn_wis_tiktok_shop_live_dashboard_5min_trend_record')
@@ -173,6 +196,9 @@ def identity(row):
 
 
 def observe(db, row, when, deleted=False, *, indexed_since=None):
+    # Retirement is not a successful backfill. Keep the actual episode intact.
+    if moxue_live_retired(row):
+        return
     ledger = row['id']
     current = db.execute("SELECT * FROM gap WHERE ledger=? AND state NOT IN ('recovered','closed')",
                          (ledger,)).fetchone()
@@ -254,6 +280,8 @@ def report_advanced(row, gap):
 
 def observe_indexed(db, row, when, *, indexed_since):
     """Apply a latest-row observation while holding the SQLite write transaction."""
+    if moxue_live_retired(row):
+        return
     report = report_time(row['reported_at'])
     if report is None or report < report_time(indexed_since):
         return
@@ -290,9 +318,13 @@ def observe_indexed(db, row, when, *, indexed_since):
             old_check = (last and last['phase'] == 'check' and current['attempts'] == 0
                          and not json.loads(last['evidence']).get('preflight_policy'))
             if new_report_day or old_check:
+                # An updated report is new evidence, not a fresh 90-minute budget.
                 db.execute("""UPDATE gap SET state='waiting', observed=?, due=MAX(due,?)
-                    WHERE id=? AND NOT EXISTS (SELECT 1 FROM dispatch WHERE gap_id=gap.id)""",
-                           (first_report_at(report, when), first_report_at(report, when) + GRACE, current['id']))
+                    WHERE id=? AND NOT EXISTS (SELECT 1 FROM dispatch WHERE gap_id=gap.id)
+                    AND NOT EXISTS (SELECT 1 FROM task_clock t WHERE t.gap_id=gap.id
+                                    AND (t.expired_at IS NOT NULL OR t.deadline<=?))""",
+                           (first_report_at(report, when), first_report_at(report, when) + GRACE,
+                            current['id'], when))
     # Repeated UNKNOWN updates refresh the evidence, never the wait or cooldown.
     # A recovery observed between reports ends the episode in observe().
     observe(db, row, first_report_at(report, when), indexed_since=indexed_since)

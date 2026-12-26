@@ -7,6 +7,7 @@
   <title>数据采集看板</title>
   <link rel="stylesheet" href="/assets/styles.css">
   <script src="/assets/dashboard.js" defer></script>
+  <script src="/assets/repair-memory.js" defer></script>
   <script src="/assets/backfill.js" defer></script>
 </head>
 <body>
@@ -16,6 +17,7 @@
       <nav aria-label="看板导航">
         <button class="tab selected" id="overview-tab" aria-controls="overview" aria-pressed="true">数据状态</button>
         <button class="tab" id="jobs-tab" aria-controls="jobs" aria-pressed="false">回补记录</button>
+        <button class="tab" id="repair-memory-tab" aria-controls="repair-memory" aria-pressed="false">修复复盘</button>
       </nav>
       <div class="health" id="health" role="status"><span class="health-dot"></span><span id="health-text">H 机接单状态读取中</span></div>
     </div>
@@ -45,6 +47,39 @@
       <div class="heading"><div><h1>回补记录</h1><p>查看派单、执行和原表核验进度</p></div><button type="button" class="secondary refresh" id="refresh-jobs"><span aria-hidden="true">↻</span> 刷新</button></div>
       <div id="jobs-error" class="notice error" role="alert" hidden></div>
       <section class="panel" aria-labelledby="jobs-heading"><div class="panel-heading"><div><h2 id="jobs-heading">最近的回补任务</h2><p>北京时间</p></div></div><div id="jobs-list"></div></section>
+    </section>
+    <section id="repair-memory" hidden>
+      <div class="heading">
+        <div><h1>修复复盘</h1><p id="memory-time">每天 23:30 复盘 · 北京时间</p></div>
+        <button type="button" class="secondary refresh" id="refresh-memory"><span aria-hidden="true">↻</span> 刷新</button>
+      </div>
+      <div id="memory-error" class="notice error" role="alert" hidden></div>
+      <div id="memory-report" hidden>
+        <section class="panel" aria-labelledby="memory-day">
+          <div class="panel-heading"><div><h2 id="memory-day"></h2><p id="memory-totals"></p></div></div>
+          <div id="memory-stats"></div>
+          <details class="table-group">
+            <summary><span class="table-label"><i class="arrow"></i>每日变化</span></summary>
+            <div id="memory-trend"></div>
+          </details>
+          <ul id="memory-notes"></ul>
+        </section>
+        <div id="memory-cards" class="cards" aria-label="按经验状态筛选"></div>
+        <section class="panel" aria-labelledby="memory-heading">
+          <div class="panel-heading">
+            <div><h2 id="memory-heading">修复经验</h2><p id="memory-filter-count" aria-live="polite"></p></div>
+            <button type="button" class="text-button" id="clear-memory">清除筛选</button>
+          </div>
+          <div class="filters">
+            <div><label for="memory-source">来源</label><select id="memory-source"></select></div>
+            <div><label for="memory-level">适用范围</label><select id="memory-level"><option value="">全部范围</option><option>通用</option><option>专项</option></select></div>
+            <div><label for="memory-added">新增日期</label><select id="memory-added"></select></div>
+            <div><label for="memory-search">搜索经验</label><input id="memory-search" type="search" placeholder="表名、原因或处理步骤" autocomplete="off"></div>
+          </div>
+          <div id="memory-list"></div>
+          <div id="memory-more" class="paging" hidden><button type="button" class="secondary" id="more-memory">查看更多</button></div>
+        </section>
+      </div>
     </section>
   </main>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title">

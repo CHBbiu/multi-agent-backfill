@@ -2,6 +2,7 @@
 import json
 from calendar import monthrange
 from datetime import date,timedelta
+from dataclasses import dataclass
 
 import h_dispatch_slots as h_slots
 import i_dispatch_slots as i_slots
@@ -9,6 +10,98 @@ import i_local_repair
 import cg_slots
 from routes import ledger_account_id
 import task_budget
+
+
+# Resource admission is deliberately three-valued.  UNKNOWN is kept separate
+# from DIFFERENT so a missing profile, lock or output path can never be used as
+# proof that two collectors are isolated.
+SAME = 'same'
+DIFFERENT = 'different'
+UNKNOWN = 'unknown'
+
+_RESOURCE_KEYS = (
+    'machine', 'source', 'table', 'account_id', 'browser_profile',
+    'download_dir', 'lock_key', 'entry', 'group',
+)
+_HARD_RESOURCE_KEYS = ('browser_profile', 'download_dir', 'lock_key', 'entry')
+
+
+@dataclass(frozen=True)
+class ResourceDecision:
+    kind: str
+    reason_code: str
+    missing: tuple = ()
+    blocker_ref: str | None = None
+
+    @property
+    def allowed(self):
+        return self.kind == DIFFERENT
+
+
+def resource_fingerprint(req, *, machine=None):
+    """Return the persisted resource identity used for admission decisions.
+
+    Callers may provide a complete ``resource_fingerprint`` mapping.  Legacy
+    requests are read from ``scope`` when possible.  Missing values are kept as
+    ``None`` instead of being guessed from platform or job names.
+    """
+    scope = req.get('scope') or {}
+    supplied = req.get('resource_fingerprint') or {}
+    return {
+        'machine': supplied.get('machine', machine if machine is not None else req.get('machine')),
+        'source': supplied.get('source', req.get('source')),
+        'table': supplied.get('table', scope.get('table')),
+        'account_id': supplied.get('account_id', scope.get('account_id')),
+        'browser_profile': supplied.get('browser_profile', scope.get('browser_profile')),
+        'download_dir': supplied.get('download_dir', scope.get('download_dir')),
+        'lock_key': supplied.get('lock_key', scope.get('lock_key')),
+        'entry': supplied.get('entry', scope.get('entry')),
+        'group': supplied.get('group', scope.get('group')),
+    }
+
+
+def resource_decision(left, right, *, blocker_ref=None):
+    """Compare two resource fingerprints without inferring isolation.
+
+    SAME is returned for an explicit shared browser, output, lock or entry, or
+    for the same source/table/account.  DIFFERENT requires every admission
+    field to be present and all hard resource identities to be distinct.
+    Any missing field becomes UNKNOWN and must be probed before admission.
+    """
+    a = resource_fingerprint(left) if 'scope' in left or 'resource_fingerprint' in left else dict(left)
+    b = resource_fingerprint(right) if 'scope' in right or 'resource_fingerprint' in right else dict(right)
+    missing = tuple(key for key in _RESOURCE_KEYS if a.get(key) in (None, '') or b.get(key) in (None, ''))
+    if missing:
+        return ResourceDecision(UNKNOWN, 'resource_fingerprint_incomplete', missing, blocker_ref)
+    if any(a[key] == b[key] for key in _HARD_RESOURCE_KEYS):
+        return ResourceDecision(SAME, 'shared_resource', (), blocker_ref)
+    if (a['source'] == b['source'] and a['table'].split('.')[-1].casefold()
+            == b['table'].split('.')[-1].casefold()
+            and str(a['account_id']) == str(b['account_id'])):
+        return ResourceDecision(SAME, 'same_source_table_account', (), blocker_ref)
+    return ResourceDecision(DIFFERENT, 'verified_resource_isolation', (), blocker_ref)
+
+
+def guard_decision(tracked, req):
+    """Return a structured reason while preserving the legacy ``guards`` API."""
+    legacy = guards(tracked, req)
+    for peer, packet in tracked:
+        old = packet.get('req') or {}
+        decision = resource_decision(old, req, blocker_ref=peer['id'])
+        if decision.kind == SAME:
+            return decision
+    # Existing source-specific guards can prove isolation for legacy receipts
+    # that predate the persisted fingerprint. Keep those explicit proofs valid.
+    if legacy is not None:
+        return ResourceDecision(DIFFERENT, 'source_guard_allowed')
+    for peer, packet in tracked:
+        old = packet.get('req') or {}
+        decision = resource_decision(old, req, blocker_ref=peer['id'])
+        if decision.kind == UNKNOWN:
+            return decision
+    if legacy is None:
+        return ResourceDecision(UNKNOWN, 'source_guard_rejected')
+    return ResourceDecision(DIFFERENT, 'source_guard_allowed')
 
 
 def snapshot(db):

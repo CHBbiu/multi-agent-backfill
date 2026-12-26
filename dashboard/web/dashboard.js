@@ -321,19 +321,24 @@ async function loadJobs() {
   }
 }
 
-function setTab(showJobs) {
-  byId('overview').hidden = showJobs;
-  byId('jobs').hidden = !showJobs;
-  for (const [id, selected] of [['overview-tab', !showJobs], ['jobs-tab', showJobs]]) {
-    byId(id).classList.toggle('selected', selected);
-    byId(id).setAttribute('aria-pressed', selected);
+function setTab(name) {
+  for (const section of ['overview', 'jobs', 'repair-memory']) {
+    const selected = section === name;
+    byId(section).hidden = !selected;
+    byId(section + '-tab').classList.toggle('selected', selected);
+    byId(section + '-tab').setAttribute('aria-pressed', selected);
   }
-  if (showJobs) loadJobs();
+  byId('health').hidden = name === 'repair-memory' || (name === 'jobs' && !data);
+  window.scrollTo(0, 0);
+  history.replaceState(null, '', location.pathname + location.search + (name === 'repair-memory' ? '#repair-memory' : ''));
+  if (name === 'jobs') loadJobs();
+  else if (name === 'repair-memory') loadRepairMemory();
   else loadOverview(true);
 }
 
-byId('overview-tab').addEventListener('click', () => setTab(false));
-byId('jobs-tab').addEventListener('click', () => setTab(true));
+for (const button of document.querySelectorAll('nav .tab')) {
+  button.addEventListener('click', () => setTab(button.getAttribute('aria-controls')));
+}
 byId('refresh').addEventListener('click', () => loadOverview(true));
 byId('refresh-jobs').addEventListener('click', loadJobs);
 byId('clear-state').addEventListener('click', () => {
@@ -362,4 +367,4 @@ for (const [id, step] of [['previous', -1], ['next', 1]]) {
 setInterval(() => {
   if (!byId('jobs').hidden && !document.hidden) loadJobs();
 }, 8000);
-loadOverview();
+if (location.hash !== '#repair-memory') loadOverview();

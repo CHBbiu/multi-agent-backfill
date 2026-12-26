@@ -79,7 +79,7 @@ class DeepSeekHarnessDeadline(unittest.TestCase):
         self.assertTrue(finish.call_args.args[0])
 
     @patch('unknown_agent.config', return_value={})
-    def test_affiliate_check_passes_matched_cases_to_the_read_only_preview(self, _config):
+    def test_affiliate_check_does_not_send_cases_to_the_read_only_preview(self, _config):
         cases = [{'case_id': 'f' * 32, 'notes': '## 现象\nattribution_incomplete:#\n'}]
         req = dict(source='rpa_H', phase='check', reason='ATTRIBUTION_INCOMPLETE:1/9', ref='a' * 32,
                    scope=dict(ledger_id=13, table='taobao_affiliate_order_detail',
@@ -92,5 +92,5 @@ class DeepSeekHarnessDeadline(unittest.TestCase):
             run_taobao_native(packet)
         command, stdin = worker.call_args.args
         self.assertNotIn('--execute', command)
-        self.assertIn('--shared-cases', command)
-        self.assertEqual(json.loads(stdin), cases)
+        self.assertNotIn('--shared-cases', command)
+        self.assertEqual(stdin, '')

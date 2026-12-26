@@ -91,7 +91,20 @@ def ledger_account_id(row):
     return None
 
 
+def moxue_live_retired(row):
+    if row.get('source_type') != 'rpa_C' or row.get('table_name') not in {
+        'pdd_shop_live_daily_data', 'd_root_project_new_brand_db.pdd_shop_live_daily_data',
+    }:
+        return False
+    name = (row.get('account_name') or '').strip()
+    return (name in {'pdd_moxue_official', '拼多多墨雪官方旗舰店', '墨雪官方旗舰店'}
+            or name.endswith('[pdd_moxue_official]')
+            or (not name and row.get('job_code') == 'pdd_daily.48fa3a6f9d150d1c6eb4'))
+
+
 def collection_excluded(row):
+    if moxue_live_retired(row):
+        return True
     if (row['source_type'] == 'rpa_H' and row.get('job_code') == 'taobao-affiliate-order-daily'
             and row['table_name'] in {'taobao_affiliate_order_detail',
                                       'd_root_project_mid_db_financialanalysis.taobao_affiliate_order_detail'}):

@@ -52,7 +52,7 @@ class AgentReceipts(unittest.TestCase):
         actual=dict(row,state='READY',rows_count=8,reported_at='2026-12-09 10:05:00')
         with (patch.object(dispatch,'latest',return_value=actual) as latest,
               patch.object(dispatch,'verify',return_value=True) as verify,
-              patch.object(dispatch,'case_payload',return_value=None),
+              patch('solution_memory.case_payload',return_value=None),
               patch.object(dispatch,'release'),patch.object(dispatch.time,'time',return_value=self.now)):
             dispatch.complete(self.db,None,{'id':req['ref']},gap,req,result,finance=enabled)
         if row['source_type'][-1] in OWNERS:

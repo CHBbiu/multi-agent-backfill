@@ -1,5 +1,6 @@
 """UU is a separate read-only channel for interrupted source jobs. No submission here."""
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ HOSTS={
     'rpa_C':('DESKTOP-HILFQI0',{'rpa_C':'rpa_C'}),
     'rpa_D':('DESKTOP-EEOIIBE',{'rpa_D':'rpa_D'}),
     'rpa_G':('DESKTOP-FIAHSIL',{'rpa_G':'rpa_G'}),
-    'rpa_H':('DESKTOP-UG3H5KK',{'rpa_H':'rpa_H','rpa_H_DSH':'rpa_H_DSH'}),
+    'rpa_H':('DESKTOP-UG3H5KK',{'rpa_H':'rpa_H','rpa_H_DSH':r'rpa_H\deepseek-harness'}),
     'rpa_I':('SC-202603071142',{'rpa-I-project':'rpa-I/project-agent','rpa-I-production':'rpa-I','rpa_I':'rpa_I'}),
     'rpa_J':('DESKTOP-TSPRTDC',{'rpa_J_code':'rpa_J_code'}),
     'rpa_K':('SC-202609211911',{'rpa_K':'rpa_K','rpa_K_code':'rpa_K_code'}),
@@ -174,18 +175,50 @@ def candidates(db,now):
     return [x[-1] for x in sorted(due)]
 
 
+# Pin renamed UU devices to the ID verified against COMPUTERNAME.
+# The remote probe still checks COMPUTERNAME before reading any session.
+DEVICE_DIGESTS={
+    'rpa_C':'c5a134b99fc8712703aad877703baa83c58969450b6fdc8fb0d8259c40039071',
+    'rpa_D':'132aba46ebc85038fb4fdf8e790c65bac898a8c7527999a7edabd10b326e1348',
+    'rpa_G':'d4efb1def84d855b9d9f40903ad5d085546aa851022968c9933369b5d1a28bc3',
+    'rpa_H':'90e0aacdc2717a4bf534733aef2ed20302ea41ce94d52c01649dd8fea6ea2890',
+    'rpa_I':'3934e31ecf177e46a419aeba58a7ab11be0f038e0e2ac638b927ca8287ca5484',
+    'rpa_J':'deb24f8db8067103d6a6ec0a96ae94bd3d209dc314613dce683fca821a5ac2a7',
+    'rpa_K':'a89e87abf1e83b3640288f77fb40a97d8ecf1dccb271af970cfdb65c27be7eb9',
+}
+
+
+def unique_device(host,devices,*,require_online=True):
+    """UU lists rpa_X. The Windows hostname is only for checking the remote end."""
+    source=next((s for s,(name,_) in HOSTS.items() if name==host),None)
+    if not source:
+        return None
+    matches=[v for v in devices if str(v.get('deviceName','')).casefold()==source.casefold()]
+    if len(matches)!=1 or matches[0].get('deviceName')!=source:
+        return None
+    device=matches[0]
+    if require_online and device.get('isOnline') is not True:
+        return None
+    uid=device.get('deviceId')
+    if not isinstance(uid,str) or not uid or sum(v.get('deviceId')==uid for v in devices)!=1:
+        return None
+    if hashlib.sha256(uid.encode()).hexdigest()!=DEVICE_DIGESTS.get(source):
+        return None
+    return device
+
+
 def poll_device(host,packets,devices,terminal):
-    matches=[v for v in devices if v.get('deviceName')==host]
-    if len(matches)!=1 or matches[0].get('isOnline') is not True:
+    device=unique_device(host,devices)
+    if not device:
         record_failure(host,time.time())
         logging.warning('UU device not uniquely online %s',host)
         return
     from tools.agent_quota_watch import run_command
-    r=run_command([EXE,'term','-d',str(matches[0]['deviceId']),'ls','--json'],timeout=22)
+    r=run_command([EXE,'term','-d',str(device['deviceId']),'ls','--json'],timeout=22)
     if r.returncode or json.loads(r.stdout).get('success') is not True:
         raise RuntimeError('terminal offline')
     for p in packets[:3]:
-        info=read_one(matches[0],p,terminal)
+        info=read_one(device,p,terminal)
         ref=p['req']['ref']
         path=OUT/(ref+'.json')
         tmp=path.with_suffix('.'+uuid4().hex+'.tmp')
@@ -201,7 +234,7 @@ def run():
     import site
     site.addsitedir(str(ROOT/'.venv/Lib/site-packages'))
     sys.path.insert(0,str(ROOT))
-    from tools.agent_quota_watch import device_inventory,terminal_json
+    from tools.agent_quota_watch import CLOSE_QUEUE,device_inventory,retry_terminal_closes,terminal_json
     OUT.mkdir(parents=True,exist_ok=True)
     logging.basicConfig(filename=OUT/'worker.log',level=logging.INFO,encoding='utf8',
                         format='%(asctime)s %(levelname)s %(message)s')
@@ -209,17 +242,22 @@ def run():
         groups={}
         for p in candidates(db,time.time()):
             groups.setdefault(route(p)[0],[]).append(p)
-    if not groups:
+    pending_close = any(CLOSE_QUEUE.glob('*.json'))
+    if not groups and not pending_close:
         return
     devices=device_inventory(EXE)
     with ThreadPoolExecutor(max_workers=2) as pool:
         checks={host:pool.submit(poll_device,host,ps,devices,terminal_json) for host,ps in groups.items()}
+        if pending_close:
+            cleanup = pool.submit(retry_terminal_closes, EXE, devices)
         for host,future in checks.items():
             try:
                 future.result()
             except Exception as exc:
                 record_failure(host,time.time())
                 logging.warning('UU check %s deferred %s',host,type(exc).__name__)
+        if pending_close:
+            cleanup.result()
 
 
 if __name__=='__main__':

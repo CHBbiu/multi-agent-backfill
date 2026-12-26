@@ -28,7 +28,7 @@ class SharedCaseDispatchTests(unittest.TestCase):
     def setUp(self):
         self.cases = {'status': 'hit', 'cases': [{'case_id': 'a' * 32, 'notes': '按业务日核对官方报表。'}]}
 
-    def test_manual_dispatch_sends_case_and_reuses_the_same_context(self):
+    def test_manual_dispatch_skips_case_search(self):
         client = Mock()
         client.tool.side_effect = [
             {'peers': [{'peer': 'rpa_D', 'online': True}]},
@@ -41,25 +41,14 @@ class SharedCaseDispatchTests(unittest.TestCase):
 
         with (tempfile.TemporaryDirectory() as directory,
               patch('agent_check.linked', link),
-              patch('agent_check.case_context', return_value=self.cases) as lookup):
+              patch('solution_memory.lookup', return_value=self.cases) as lookup):
             checks = AgentChecks(Path(directory) / 'agent-checks.sqlite3')
             request = checks.create('rpa_D', 'target_table', '2026-12-08', ['job'],
                                     {'ledger_id': 123, 'availability_reason': 'collector_failed'})
             self.assertEqual(request['state'], 'SUBMIT_UNKNOWN')
-            self.assertIn(self.cases['cases'][0]['notes'], client.tool.call_args.kwargs['text'])
-            self.assertEqual(json.loads(request['case_context']), self.cases)
-            lookup.assert_called_once_with('target_table', 'collector_failed', request['id'])
-
-    def test_manual_failure_looks_up_cases_again(self):
-        with tempfile.TemporaryDirectory() as directory:
-            checks = AgentChecks(Path(directory) / 'agent-checks.sqlite3')
-            receipt = checks.execution({'id': 'run', 'source_type': 'rpa_D', 'table_name': 'target_table',
-                                        'period': '2026-12-08', 'job_code': 'job'}, {})
-            with patch('agent_check.review_failed_case', return_value=self.cases) as review:
-                checks.review_failure(receipt, 'collector_failed')
-                checks.review_failure(receipt, 'collector_failed')
-            review.assert_called_once_with('rpa_D', 'target_table', 'collector_failed', receipt['id'], scope={})
-            self.assertEqual(json.loads(checks.get(receipt['id'])['case_context'])['failure'], self.cases)
+            self.assertNotIn(self.cases['cases'][0]['notes'], client.tool.call_args.kwargs['text'])
+            self.assertIsNone(request['case_context'])
+            lookup.assert_not_called()
 
 
 class IProductionTests(unittest.TestCase):

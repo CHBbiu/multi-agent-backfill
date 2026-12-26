@@ -22,7 +22,15 @@ def mark_running(db, gap_id, now):
 
 
 class DKOwner(unittest.TestCase):
-    setUp = fixtures.DualSlotTests.setUp
+    def setUp(self):
+        fixtures.DualSlotTests.setUp(self)
+        # These fixtures exercise legacy agent routes, independently of the
+        # machine's live C/D direct-routing rollout switches.
+        if isinstance(self, DKOwner):
+            from tempfile import TemporaryDirectory
+            from pathlib import Path
+            runtime = self.enterContext(TemporaryDirectory())
+            self.enterContext(patch.object(d, 'RUNTIME', Path(runtime)))
     enqueue = fixtures.DualSlotTests.enqueue
 
     def add(self, i, source, job, **values):

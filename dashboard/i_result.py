@@ -1,6 +1,8 @@
 """Source-owned final results for I. The controller owns routing, counters and the outbox."""
 import json
+import repair_dispatch
 import executor_watch
+import task_budget
 from contextlib import nullcontext
 import executor_policy
 import re
@@ -156,6 +158,7 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
     now=time.time()
     prior=req['previous']
     info=dict(prior,result=result,i_owner=True)
+    repair_dispatch.remember_lookup(req, info)
     if req['source'] in c_owner.SOURCES and req.get('h_parallel') and result.get('needs_exclusive') is True:
         info['cg_exclusive']=True
     for key in ('source_runs_detail','source_runs','access_failure','access_final','source_turn','i_release','i_final_verified','lock_since',
@@ -171,6 +174,8 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
     started=result.get('started') is True
     run=result.get('run_id')
     delay=0
+    inspect_slider=False
+    slider_final=False
     if pending_deployment(result):
         return 'audit'
     if delivery:
@@ -225,7 +230,9 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
                 info['source_runs_detail']=list(fresh.values())
                 attempts+=len(fresh)
                 repairs+=sum(r['phase']=='repair' for r in fresh.values())
-        access=h_owner.access_reason(result)
+        slider=repair_transition.slider_failure(req,result)
+        prior_slider=prior.get('slider_repair')
+        access='captcha' if slider else h_owner.access_reason(result)
         lock=busy(result) and not access
         if lock:
             info['lock_since']=prior.get('lock_since',now)
@@ -266,7 +273,8 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
                     fields=('run_id','phase','status','kind','report_day','started','terminal','evidence',
                             'ledger_ids','business_day','account_id','job_code','change_id')
                     info.setdefault('source_runs_detail',[]).append({k:record[k] for k in fields if k in record})
-        elif access and (req['i_owner'].get('ordinary') or req['i_owner'].get('repairs')):
+        elif access and (req['i_owner'].get('ordinary') or (
+                req['i_owner'].get('repairs') and (fixed or not prior_slider))):
             attempts+=1
             info['access_before_start']=prior.get('access_before_start',0)+1
             phase='repair' if phase=='repair' and (fixed or not req['i_owner']['ordinary']) else 'execute'
@@ -281,6 +289,20 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
                 and not access and not lock and not req['i_owner'].get('repair_paused'))
         if defect:
             info['confirmed_defect']=True
+        # A live slider failure changes the next phase, never the counters
+        # for an unmodified diagnosis or the limits on the existing order.
+        repair_left=repairs+info.get('repair_rounds',0)<2 and req['i_owner'].get('repairs')
+        inspect_slider=(slider and repair_left and not req['i_owner'].get('repair_paused')
+                        and (req['phase']=='execute' or fixed))
+        if inspect_slider:
+            info['slider_repair']=True
+        elif prior_slider and (slider or result.get('reason_code')=='no_code_defect'
+                               or (not repair_left and access)):
+            slider_final=True
+            if access:
+                info['access_final']=True
+        elif prior_slider and access and not fixed:
+            info.pop('slider_repair',None)
         delay=COOLDOWN if started or lock or result.get('confirmed_not_started') else 1800
         if req['source'] in c_owner.SOURCES and result.get('needs_exclusive') and not started:
             delay=COOLDOWN
@@ -296,14 +318,14 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
             delay=repair_transition.delay(req,result,now,delay)
     if not delivery and not started and not access and not done:
         from timeout_queue import schedule_delay
-        delay=schedule_delay(result,now,delay)
+        delay=schedule_delay(result,now,delay,req)
     info['repair_attempts']=repairs
     success=done and status in ('completed','empty')
     exhausted=attempts-repairs>=3 and repairs+info.get('repair_rounds',0)>=2
-    if done and status=='failed' and result.get('round_finished') is True:
+    if done and status=='failed' and result.get('round_finished') is True and not inspect_slider:
         info['source_finished']=True
         exhausted=True
-    state='closed' if success else 'blocked' if exhausted else 'waiting'
+    state='closed' if success else 'blocked' if exhausted or slider_final else 'waiting'
     if not success and not delivery and executor_policy.credentials(result):
         info['credential_pause']=True
         state='blocked'
@@ -325,6 +347,8 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
         if range_finals is None:
             db.execute('BEGIN IMMEDIATE')
             executor_watch.check_snapshot(db,flight)
+        if state=='waiting' and not attempts and not repairs:
+            task_budget.discard_wait_clock(db,gap,flight,req,result)
         db.execute('INSERT INTO history VALUES(?,?,?,?,?)',(flight['id'],gap['id'],phase,json.dumps(info,ensure_ascii=False),now))
         db.execute("""UPDATE gap SET state=CASE WHEN state IN ('closed','recovered') AND ?='waiting'
                     THEN state ELSE ? END, attempts=?,due=?,detail=? WHERE id=?""",

@@ -24,6 +24,15 @@ def sample(task='pdd_orders'):
 
 
 class Manual(unittest.TestCase):
+    def test_original_deadline_beats_new_window(self):
+        from datetime import datetime, timezone
+        limit = datetime.fromtimestamp(NOW + 101, timezone.utc).isoformat()
+        with patch.dict(c.os.environ, BACKFILL_NOT_AFTER=limit):
+            self.assertEqual(c.manual_deadline(), NOW + 101)
+        with patch.dict(c.os.environ, BACKFILL_NOT_AFTER='2026-12-22T20:00:00'):
+            with self.assertRaises(ValueError):
+                c.manual_deadline()
+
     def setUp(self):
         clock = patch.object(c.time, 'time', return_value=NOW)
         clock.start()

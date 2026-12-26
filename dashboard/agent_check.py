@@ -22,7 +22,6 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from i_production import PEER as I_PRODUCTION_PEER, PROTOCOL as I_PRODUCTION_PROTOCOL, SOURCE as I_SOURCE
 from native_backfill import (ACCOUNT_NAME_POLICY, C_SOURCE, DISCOVERY_RULES, EXECUTION_RULES, SOURCE,
                              NativeError, proposal_from, source_machine, uses_source_agent)
-from solution_memory import case_context, context_text
 from source_receipts import complete_receipt, request_status as source_request_status
 from receipt_plan import date_hint
 
@@ -213,40 +212,6 @@ def require_online_peer(peer, client):
         raise AgentError('Agent 连接通道暂不可用')
     if not any(item.get('peer') == peer and item.get('online') and not item.get('revoked') for item in peers):
         raise AgentError('来源电脑的 Agent 当前离线或授权不可用')
-
-
-def send_case_review(client, peer, table, ref, phase, context, *, scope=None):
-    cases = context_text(context)
-    if not cases:
-        return None
-    reviewer = {I_PRODUCTION_PEER: 'rpa-I-project', 'rpa_H_DSH': 'rpa_H'}.get(peer, peer)
-    review_id = uuid5(NAMESPACE_URL, f'rpa-solutions-review:{ref}:{phase}').hex
-    details = {key: scope[key] for key in ('ledger_id', 'job_code', 'business_day', 'account_name')
-               if scope and key in scope}
-    details.update(table=table, phase=phase)
-    message = ('只读核对本次回补的共享案例，说明适用条件与需要核实的证据。'
-               '不要启动任务、修改代码或写入数据。请返回参考的案例号与结论。\n'
-               + json.dumps(details, ensure_ascii=False) + cases)
-    try:
-        response = client.tool('start_session', peer=reviewer, workspace='rpa', client_id=review_id,
-                               effort='low', title='只读核对回补案例', text=message)
-        result = response.get('result') or {}
-        session = result.get('session_id')
-        return {'peer': reviewer, 'request_id': response.get('id'), 'session_id': session,
-                'status': 'accepted' if session else response.get('status') or 'unavailable'}
-    except (AgentError, TimeoutError, OSError):
-        return {'peer': reviewer, 'status': 'unavailable'}
-
-
-def review_failed_case(source, table, reason, ref, *, scope=None):
-    context = case_context(table, reason, ref)
-    if context['cases'] and source_machine(source):
-        try:
-            with linked(source) as (peer, client):
-                context['review'] = send_case_review(client, peer, table, ref, 'failed', context, scope=scope)
-        except (AgentError, TimeoutError, OSError):
-            context['review'] = {'status': 'unavailable'}
-    return context
 
 
 def limit_report(value):
@@ -514,17 +479,6 @@ class AgentChecks:
     def discovery_receipt(self, job_id):
         return self._receipt(job_id,'-discovery')
 
-    def review_failure(self, receipt, reason):
-        current = self.get(receipt['id'])
-        context = json.loads(current['case_context']) if current.get('case_context') else {}
-        if 'failure' not in context:
-            stored = json.loads(current['job_codes'])
-            scope = stored.get('scope') if isinstance(stored, dict) else None
-            context['failure'] = review_failed_case(current['source'], current['table_name'], reason, current['id'], scope=scope)
-            with closing(self._connect()) as conn, conn:
-                conn.execute('UPDATE agent_check SET case_context=? WHERE id=?',
-                             (json.dumps(context, ensure_ascii=False), current['id']))
-
     def _accept(self, job, response, *, original=None):
         save=partial(self._update,job['id'],original=original)
         result = response.get('result') or {}
@@ -539,14 +493,6 @@ class AgentChecks:
     def _submit(self, job):
         attempted = False
         stored = json.loads(job['job_codes'])
-        if job.get('case_context') is None and job['state'] == 'SUBMITTING':
-            reason = stored['scope'].get('availability_reason') if isinstance(stored, dict) else None
-            context = case_context(job['table_name'], reason, job['id'])
-            with closing(self._connect()) as conn, conn:
-                conn.execute('UPDATE agent_check SET case_context=? WHERE id=? AND case_context IS NULL',
-                             (json.dumps(context, ensure_ascii=False), job['id']))
-            job = self.get(job['id'])
-        context = json.loads(job['case_context']) if job.get('case_context') else None
         try:
             with self._job_link(job) as (peer, client):
                 require_online_peer(peer, client)
@@ -563,14 +509,8 @@ class AgentChecks:
                     message = json.dumps({'protocol': I_PRODUCTION_PROTOCOL,
                                           'action': phase, 'scope': scope, 'policy': EXECUTION_RULES},
                                          ensure_ascii=False)
-                    if context and context['cases'] and 'review' not in context:
-                        context['review'] = send_case_review(client, peer, job['table_name'], job['id'], phase, context,
-                                                             scope=scope)
-                        with closing(self._connect()) as conn, conn:
-                            conn.execute('UPDATE agent_check SET case_context=? WHERE id=?',
-                                         (json.dumps(context, ensure_ascii=False), job['id']))
                 else:
-                    message = prompt_for(job) + context_text(context)
+                    message = prompt_for(job)
                 result = client.tool('start_session', peer=peer, workspace='rpa', client_id=job['id'],
                                      effort='low', title=title, text=message)
             return self._accept(job, result)

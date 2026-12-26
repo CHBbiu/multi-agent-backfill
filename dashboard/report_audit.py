@@ -6,7 +6,7 @@ from collections import defaultdict
 from contextlib import closing
 from datetime import timedelta
 
-from routes import ROUTES, collection_excluded
+from routes import ROUTES, collection_excluded, moxue_live_retired
 from storage import connect, query, get_workers, one
 from unknown_watch import RUNTIME, ENV
 
@@ -59,7 +59,8 @@ def check(conn):
     now=one(conn,'SELECT NOW() AS ts')['ts']
     today=now.date()
     day=today-timedelta(days=1)
-    expected={tuple(r[:4]):(r[4],'历史规律待核实') for r in history(conn,today)}
+    expected={tuple(r[:4]):(r[4],'历史规律待核实') for r in history(conn,today)
+              if not moxue_live_retired(dict(source_type=r[0],job_code=r[1],table_name=r[2],account_name=r[3]))}
     workers=get_workers(conn)
     for route in ROUTES.values():
         worker=workers.get(route.source,{})

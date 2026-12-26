@@ -1,5 +1,6 @@
 """Persist the source's final decision before releasing the reservation. No business DB reads."""
 import json
+import repair_dispatch
 import executor_watch
 from contextlib import nullcontext
 import executor_policy
@@ -113,7 +114,8 @@ def message(db,gap,evidence,state):
         if (isinstance(summary,str) and re.fullmatch(r'[一-鿿，。 、]{3,100}',summary)
                 and not item.get('access_reason')):
             why=summary.rstrip('。')
-        elif result.get('reason_code')=='no_code_defect':
+        elif result.get('reason_code')=='no_code_defect' and not (
+                evidence.get('slider_repair') or evidence.get('vip_slider_repair')):
             why='执行端未查到可修复的程序问题'
         lines.append('回补未成功的原因：'+why+'。')
         if changes!=0:
@@ -122,12 +124,13 @@ def message(db,gap,evidence,state):
 
 
 def denied_empty(req, result):
-    # An explicit permission skip cannot support an empty receipt.
+    # The user explicitly accepts a permission-denied shop as empty for this
+    # one K-machine table. Keep this scoped to the approved table.
     return (req.get('source')=='rpa_K' and
             req.get('scope',{}).get('table','').split('.')[-1]=='douyin_jingxuanlianmeng_team_service_fee_order_daily'
-            and (result.get('status')=='empty' or result.get('platform_empty') is True)
             and (result.get('permission_denied') is True or
-                 bool(re.search(r'(?:平台以|因|由于)(?:店铺|平台|账号)?权限不足[，、 ]*跳过',str(result.get('reason') or '')))))
+                 bool(re.search(r'(?:平台以|因|由于)(?:店铺|平台|账号)?权限不足[，、 ]*跳过',
+                                str(result.get('reason') or '')))))
 
 
 def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False,range_finals=None):
@@ -140,14 +143,21 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
     phase=req['phase']
     delivery=phase=='delivery_audit'
     origin=req.get('delivery',{}).get('ref') if delivery else req['ref']
+    # Permission denial for the approved table follows the user's EMPTY policy.
+    if denied_empty(req,result):
+        result=dict(result)
+        result['status']='empty'
+        result['platform_empty']=True
+        result['rows_count']=0
+        result['permission_denied']=True
+        result['reason']=result.get('reason') or '平台权限不足，按无数据处理'
     status=result.get('status')
     if result.get('original_ref') and result['original_ref']!=origin:
         return 'audit'
     if not result.get('original_ref') and result.get('ref') not in (None,req['ref']):
         return 'audit'
-    if denied_empty(req,result):
-        return 'audit'
     info=dict(prev,h_owner=True,result=result)
+    repair_dispatch.remember_lookup(req, info)
     batch = d_batch.spec(req)
     info.pop('d_batch',None)
     info.pop('shopee_batch',None)
@@ -211,7 +221,9 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
             if status=='not_backfill':
                 info['h_recovery']=False
     else:
-        access=h_owner.access_reason({k:v for k,v in result.items() if k!='original_ref'})
+        slider = repair_transition.slider_failure(req,result)
+        prior_slider = prev.get('slider_repair') or prev.get('vip_slider_repair')
+        access='captcha' if slider else h_owner.access_reason({k:v for k,v in result.items() if k!='original_ref'})
         started=result.get('started') is True
         if (not done and (status not in ('wait','blocked') or started or result.get('run_id'))
                 or (result.get('restore_verified') is False and not result.get('round_finished'))):
@@ -227,7 +239,11 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
             phase='execute'
         if access:
             info['access_failure']=access
-        if not duplicate and (started or (access and budget.get('ordinary'))):
+        # A fixed login preflight can still encounter a challenge. Charge only
+        # the repair round in that case, never an extra ordinary attempt.
+        slider_fix = fixed and not started and status == 'blocked' and (
+            slider or prior_slider)
+        if not duplicate and (started or (access and budget.get('ordinary') and not slider_fix)):
             attempts+=1
             if started and phase=='repair':
                 repairs+=1
@@ -235,7 +251,7 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
                 info['access_before_start']=prev.get('access_before_start',0)+1
         elif done and not duplicate and result.get('started') is None:
             info['count_unknown']=True
-        if fixed and not started and status=='blocked' and not access:
+        if fixed and not started and status=='blocked' and (not access or slider_fix):
             info['repair_rounds']=prev.get('repair_rounds',0)+1
         # H/D/K also accept a source-owned repair request under their original
         # contract. An explicit resource, access or service failure wins.
@@ -249,18 +265,33 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
         if promote:
             info['confirmed_defect']=True
         left=h_owner.budget(json.loads(gap['payload']),info,attempts,repairs)
+        # Keep the ordinary access cooldown, but route the next admission to
+        # exclusive diagnosis. An unchanged repair must not loop on a CAPTCHA.
+        inspect_slider = (slider and not duplicate and not budget.get('repair_paused')
+                          and left['repairs'] > 0 and not executor_policy.credentials(result)
+                          and (req['phase'] == 'execute' or fixed))
         if done and status in ('completed','empty'):
             state='closed'
-        elif access and not left['ordinary']:
+        elif prior_slider and result.get('reason_code')=='no_code_defect':
             state='blocked'
             info['access_final']=True
-        elif done and result.get('round_finished') is True and not left['repair_paused']:
+        elif access and not inspect_slider and (not left['ordinary'] or
+                (prior_slider and (slider or not left['repairs']))):
+            state='blocked'
+            info['access_final']=True
+        elif done and result.get('round_finished') is True and not left['repair_paused'] and not inspect_slider:
             state='blocked'
             info['source_finished']=True
         elif not left['ordinary'] and not left['repairs']:
             state='blocked'
             info['repair_paused']=left['repair_paused']
         else:
+            if inspect_slider:
+                info['slider_repair'] = True
+            elif prior_slider and access and not fixed:
+                # A new, unrelated access problem follows the ordinary rules.
+                info.pop('slider_repair',None)
+                info.pop('vip_slider_repair',None)
             state='waiting'
             delay=COOLDOWN if started else 1800
             if access or result.get('external_blocker'):
@@ -280,7 +311,7 @@ def save(db,gap,flight,req,result,*,used_repairs,new_terminal_runs,finance=False
                 delay=repair_transition.delay(req,result,now,delay)
     if state=='waiting' and not delivery and not started and not access and not fixed:
         from timeout_queue import schedule_delay
-        delay=schedule_delay(result,now,delay)
+        delay=schedule_delay(result,now,delay,req)
         # A later verified non-start should not reset a completed startup cooldown.
         startup=req.get('verified_startup_review') or {}
         if (startup.get('ref')==req['ref'] and startup.get('ledger')==gap['ledger']

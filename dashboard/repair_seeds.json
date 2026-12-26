@@ -1,0 +1,393 @@
+[
+  {
+    "ref": "f8e849770b5e4b0c825e09d6fc3a9e93",
+    "source": "rpa_D",
+    "table": "tiktok_shop_creator_order_detail_daily",
+    "reason": "collector_failed",
+    "cause": "直接打开订单链接时仅出现外壳，达人页签尚未初始化。",
+    "applicability": "已登录且可核实店铺，订单页缺少达人页签。",
+    "steps": [
+      "从已核验的店铺首页经交易菜单进入订单页。",
+      "确认页签选中，核对目标日、官方计数、生产回执与原表。"
+    ],
+    "verification": "原修订版单日运行，官方、回执、原表均为零行。保留迟到缓冲规则。"
+  },
+  {
+    "ref": "3b4c15e150c54e27901904232cf062d8",
+    "source": "rpa_D",
+    "table": "tiktok_shop_creator_order_detail_daily",
+    "reason": "collector_failed",
+    "cause": "已选中页签仍被重复点击，覆盖层拦截鼠标事件。",
+    "applicability": "已核实订单页和店铺，页签已有选中状态。",
+    "steps": [
+      "先读取选中状态，已选中时跳过重复点击。",
+      "核实官方滚动窗口覆盖目标日，再对比源计数和回执。"
+    ],
+    "verification": "原表与回执零行一致，仅证实日内快照。"
+  },
+  {
+    "ref": "b1653754bfe34441892ca33641a9535b",
+    "source": "rpa_D",
+    "table": "ttus_wis_creator_chat_message_record",
+    "reason": "refresh_failed:ZiniaoCliError",
+    "cause": "聊天续页缺少卖家角色、创作者不唯一或参与者为空，原解析器拒绝整页。",
+    "applicability": "平台显式店铺编号和会话所有者可独立核实，可完整读取历史。身份冲突不能套用。",
+    "steps": [
+      "保留异常会话并标注归属待核实，遍历普通及归档列表至末页。",
+      "逐页验证会话历史。窗口内有归属不明的消息时停止导入。",
+      "按业务唯一键写入，核对原表和原台账。"
+    ],
+    "verification": "三个业务日分别核验 855、1、4 行。隔离修订实测成功，不能据此推断长期部署。",
+    "also": [
+      "ab76dda2b1e7407c87ddf0971a8e0e8e",
+      "aa910a4e7a844fa4a1fe39db639254b5"
+    ]
+  },
+  {
+    "ref": "54f711e0c287471a9a68660d3306e101",
+    "source": "rpa_I",
+    "table": "kuaishou_freight_insurance_realtime",
+    "reason": "COLLECT_FAILED:m4:exit=1",
+    "cause": "混合单日和月度采集时，幂等写入保留原采集窗口，按首次采集窗口计数会漏掉已有订单。",
+    "applicability": "原导出和业务键完整，旧订单保留了初次导入窗口。订单归属另查。",
+    "steps": [
+      "用单日后重采月度的样本复现旧统计漏计。",
+      "按订单实际生效时间和店铺核验业务窗口，逐键对比导出和原表。"
+    ],
+    "verification": "修复版采集后 209 行逐项一致，无重复订单，台账就绪。"
+  },
+  {
+    "ref": "eadecb5711aa4e4fb6414f646120c539",
+    "source": "rpa_I",
+    "table": "kuaishou_freight_insurance_realtime",
+    "reason": "stage=query reason=incomplete_pages",
+    "cause": "累计查询超过平台分页上限，原入口无法限定到单店单日。",
+    "applicability": "目标日与店铺可独立核实，不变更订单归属规则。",
+    "steps": [
+      "保留跨窗口计数修复，增加单店单日的范围限制及并发写入保护。",
+      "验证完整分页和业务键，已存在且一致的数据保留原值。"
+    ],
+    "verification": "三项测试通过，目标日 1525 笔订单逐笔核验，未重复写入。"
+  },
+  {
+    "ref": "88fa36f25b344a92891f35fc812c40df",
+    "source": "rpa_D",
+    "table": "ttvn_wis_tiktok_shop_live_dashboard_5min_trend_record",
+    "reason": "collection_failed",
+    "cause": "单日趋势回补在按业务键更新后又删除同场直播最终时间之外的已有实时趋势。",
+    "applicability": "只补目标日趋势，需要保留既有实时记录。",
+    "steps": [
+      "在单日入口移除范围外清理，只按业务键新增或更新。",
+      "隔离验证已有趋势不受影响，核对定时入口和单日回执。"
+    ],
+    "verification": "生产作业正常退出，426 条趋势记录上报就绪。"
+  },
+  {
+    "ref": "be07c130a86048b69dfd00127ff1caa5",
+    "source": "rpa_I",
+    "table": "qianniu_expense_daily_summary",
+    "reason": "status=local_auth_required",
+    "cause": "千牛费用补采无条件更新已有业务键的非键字段。",
+    "applicability": "已验证单店单日范围，存在并发快照保护。",
+    "steps": [
+      "保留并发检查，逐字段比较并做差异更新。",
+      "检查物流、营销、结算三分类与合并表逐项相符。"
+    ],
+    "verification": "部署和磁盘版本核验通过，三类共 12 行与合并表及台账一致。"
+  },
+  {
+    "ref": "353084df182e409f995a34bbe1b11b95",
+    "source": "rpa_D",
+    "table": "ttvn_wis_tiktok_shop_live_dashboard_traffic_source_record",
+    "reason": "collection_failed",
+    "cause": "直播流量归档已完成，清理确认超时导致入库和上报未启动，原入口无法从归档恢复。",
+    "applicability": "原单确已结束，归档完整且业务日期和来源可核实。缺少凭据时禁用。",
+    "steps": [
+      "核对持锁作业终态、归档和既有发布凭据。",
+      "从同一份归档恢复未完成的入库和上报步骤，验证幂等性和重复发布保护。"
+    ],
+    "verification": "恢复入口实测完成 48 行入库及上报，未重新采集。不表示浏览器连接已恢复。"
+  },
+  {
+    "ref": "fa2dec34819149e18a3dc95e8c75ccec",
+    "source": "rpa_D",
+    "table": "shopee_vn_affiliate_order_daily_record",
+    "reason": "refresh_failed:ZiniaoCliError",
+    "cause": "单日补报筛选了回执，实际发送时仍遍历了其他作业的队列。",
+    "applicability": "有经过核验的目标回执及唯一事件编号。",
+    "steps": [
+      "将事件编号过滤传递到实际发布函数。",
+      "隔离测试同时放入无关事件，确认其状态未变。"
+    ],
+    "verification": "只补报目标事件，台账 12 条就绪，未重采或重写业务明细。"
+  },
+  {
+    "ref": "d54138eaeb74475684cdb3f8b6d5c0d3",
+    "source": "rpa_D",
+    "table": "shopee_vn_affiliate_order_daily_record",
+    "reason": "refresh_failed:ZiniaoCliError",
+    "cause": "队列按事件隔离后，台账补报仍可能无条件覆盖另一通道刚提交的结果。",
+    "applicability": "目标回执与归档逐键一致，能核实原台账状态和报告时间。",
+    "steps": [
+      "把原状态和上报时间作为写入保护条件，任一变化即停止覆盖。",
+      "模拟另一作业先行完成，验证补报不会改写新结果。"
+    ],
+    "verification": "联盟订单仅补报一次，台账回读 30 行就绪。"
+  },
+  {
+    "ref": "4c1b4eb1abe741dba2b27312040e2aaf",
+    "source": "rpa_D",
+    "table": "shopee_vn_return_refund_detail_record",
+    "reason": "refresh_failed:RuntimeError",
+    "cause": "售后补报虽按事件隔离，写入保护分支却只覆盖联盟订单路线。",
+    "applicability": "售后业务日期取归档中的申请日期及行键，需要核实原台账版本。",
+    "steps": [
+      "将原状态与上报时间保护覆盖售后路径，校验目标事件。",
+      "按售后日期核实归档，仅发送本单事件并回读。"
+    ],
+    "verification": "已提交归档中目标业务日为零行，台账按原路线记录 READY。"
+  },
+  {
+    "ref": "574893829a4e4beca98f8bc1f97a9c9e",
+    "source": "rpa_I",
+    "table": "jd_merchant_settlement_pending_daily",
+    "reason": "COLLECT_FAILED:exit=1",
+    "cause": "新版京东账单导出控件及任务匹配改变，原双表入口还采用先删后插。",
+    "applicability": "待结算和已结算账单同批处理，可校验店铺、日期、类型及源行号。",
+    "steps": [
+      "核验新版控件和导出任务标识，避免混用历史任务。",
+      "改为按业务唯一键增量写入，覆盖空报表、重复运行与其他日期隔离。"
+    ],
+    "verification": "故障、正常和重复测试通过。待结算 400 行一致，已结算经平台两次确认无数据。"
+  },
+  {
+    "ref": "754e01e93bdd404d93607061136554e3",
+    "source": "rpa_D",
+    "table": "ttvn_wis_tiktok_finance_transaction_order_detail_record",
+    "reason": "refresh_failed:ValueError",
+    "cause": "整批导入将同一交易和结算日的运费拆分行误判为普通重复键。",
+    "applicability": "既有归档来源、哈希和日期范围可信，拆分符合已核实的运费规则。其他重复键不得直接合并。",
+    "steps": [
+      "只对符合规则的拆分行合并并核对各结算日总金额不变。",
+      "验证归档全批范围，复用原锁和正式导入逻辑，按结算日回读。"
+    ],
+    "verification": "三日新增 359 行、保留 946 行，三个结算日回执均已核实。"
+  },
+  {
+    "ref": "40c9e45a5f4b4603b7a1ce25cc71cc3e",
+    "source": "rpa_K",
+    "table": "douyin_jingxuanlianmeng_alliance_order_detail",
+    "reason": "job_failed",
+    "cause": "浏览器重建标签页包装对象后，按对象身份比较误关了店铺页及根页面。",
+    "applicability": "切店时页面对象可能重新创建，底层标签页标识稳定。",
+    "steps": [
+      "按底层标签页标识对照待关闭页和保留页，根页面始终受保护。",
+      "复现包装对象重建，检查页面清理范围和切店后身份。"
+    ],
+    "verification": "同一修改在两个业务日完成回补，复用已完成店铺结果。平台权限跳过不计为采集成功。",
+    "also": [
+      "419f5a5adc5d429d927acd96f4a6dcf2"
+    ]
+  },
+  {
+    "ref": "eb676049219d4b9180a7a94b7f1f4781",
+    "source": "rpa_D",
+    "table": "ttvn_wis_tiktok_finance_transaction_order_detail_record",
+    "reason": "refresh_failed:TimeoutError",
+    "cause": "财务结算采集只识别英文标签，切换中文后页面预检失败。",
+    "applicability": "页面语言可核实，店铺、已结算标签、导出历史和日期范围均可验证。",
+    "steps": [
+      "根据正式页面补充已核验的本地化标签，保留店铺和日期校验。",
+      "预检与正式导出分开，遵守共享档案锁和定时让行。"
+    ],
+    "verification": "修改后页面预检通过。同范围后续导入、台账与原表均 627 行，仅确认预检修复和业务结果。"
+  },
+  {
+    "ref": "52995cc44cbc4fe0b510d1bc8e07a752",
+    "source": "rpa_D",
+    "table": "tiktok_shop_creator_order_detail_daily",
+    "reason": "collector_failed",
+    "cause": "订单页加载延迟、已选菜单重复点击，整批入口未恢复达人订单页签。",
+    "applicability": "目标店铺及页面身份有效，页签已选中或仍在异步加载。",
+    "steps": [
+      "等待目标页就绪，先检查选中状态，避免重复点击。",
+      "分别验证单日与整批入口的页签恢复，再核对导出、入库和上报。"
+    ],
+    "verification": "单日修复通过 8 项测试及 3 行核验，整批入口通过 9 项测试及 12958 行核验。",
+    "also": [
+      "51268667bb6c4b98ba3276410feb229b"
+    ]
+  },
+  {
+    "ref": "e2fd3b802da1496aa47b21f85966e203",
+    "source": "rpa_I",
+    "table": "qianniu_expense_daily_summary",
+    "reason": "status=local_auth_required",
+    "cause": "后续登录失败且未写入时，千牛费用上报覆盖先前已核实的结果。",
+    "applicability": "仅限同店同日四表、原成功回执、导出、业务键和金额完整一致。若明细变动或缺证则不适用。",
+    "steps": [
+      "失败重试记录照常保留，核实本次未写入任何业务数据。",
+      "交叉核对三分类与费用汇总，证据完整才由原上报入口保留有效结果。"
+    ],
+    "verification": "两日四表均就绪，合并表分别 12、13 行。未重写明细，不能推断登录已恢复。",
+    "report": "outputs/ih-20261221-1927/处理记录.md",
+    "also": [
+      "cca9f8e4ad5c4c38be7467c861039dc6",
+      "3a0b19ad09a744d7a34e817ba26f5817",
+      "d7548503bdac45ec889532db245a3c15",
+      "6ce1de11198843dc9002bc5e5d24edd9",
+      "5316a4ed08b64fb6afd321028926ed5b",
+      "457f73f1feab4975a47791e728d0da7c",
+      "021889b70eb0424a8803c9609e62bd80"
+    ]
+  },
+  {
+    "ref": "1beeb674076445928a24ef41912facec",
+    "source": "rpa_I",
+    "table": "xhs_juguang_account_flow_daily",
+    "reason": "status=failed",
+    "cause": "聚光流水的空查询误入导出流程，下载超时。旧写入方式还会先清理目标范围。",
+    "applicability": "已确认平台查询成功，账号、资金筛选、日期和分页都匹配。页面未加载或权限受限不适用。",
+    "steps": [
+      "成功响应后复查两次空结果，确认无流水才跳过下载。",
+      "按业务键增量写入，分别核对流水与采集日志，日志按发布业务行数计数。"
+    ],
+    "verification": "三组定向双表均确认无数据。非空防误判和重复执行已测试，未重复提交导出。",
+    "report": "outputs/i-seven-20261221/处理结果.md",
+    "also": [
+      "f527b6046e864e3781df45ef0d64e828",
+      "5c14c2b59193469eb52dfede3b8b4f06",
+      "a841933fee8e4e3b9792e7ffa9eae42b",
+      "df57f874c9b14f8593265efcbea71c76",
+      "73f81ffcd26f4873ba0daf3f2dfb81c0"
+    ]
+  },
+  {
+    "ref": "6215bfb83d9e45478dba1f228d48f583",
+    "source": "rpa_I",
+    "table": "tmall_sold_order_daily",
+    "reason": "missing_shops",
+    "cause": "天猫订单同步快照变化时先删除记录再插入，可能影响并发写入。",
+    "applicability": "主表按子订单唯一键，同步表按店铺和付款日期联合键。",
+    "steps": [
+      "主表和同步快照均按业务键新增或差异更新。",
+      "检测跨店或付款日期冲突，拒绝覆盖，核对两表及正式汇总口径。"
+    ],
+    "verification": "故障、正常、重复运行通过。1335 条唯一子订单、同步回执和两表台账一致。",
+    "also": [
+      "6215bfb83d9e45478dba1f228d48f583-16269"
+    ]
+  },
+  {
+    "ref": "2de99ad0ba7a40dca5d0cf7a162ba42d",
+    "source": "rpa_H",
+    "table": "dewu_product_seeding_promotion_detail",
+    "reason": "COLLECT_FAILED:stage=runner reason=module_not_recorded",
+    "cause": "商品种草明细写库失败，外层仅显示模块未记录，排查发现缺表。",
+    "applicability": "已定位到缺表且存在项目原始结构定义，恢复结构前须核实权限和真实环境。",
+    "steps": [
+      "按原项目结构仅恢复缺失表，核对列和索引。按业务键增改，不清空已有数据。",
+      "同批次导出经两次核对均仅有表头后，才按原流程上报无数据。"
+    ],
+    "verification": "明细表零行，批次回执和台账均确认无数据。未验证后续定时采集。"
+  },
+  {
+    "ref": "48a3d83d962d4922a415144cdb93bee5",
+    "source": "rpa_G",
+    "table": "pdd_financial_cash_flow",
+    "reason": "task_failed:dead:retryable:实际登录店铺与名单不符",
+    "cause": "平台显示名称与名单不同，原入口未识别该别名且会先删后插。",
+    "applicability": "已通过平台稳定店铺编号唯一核实身份。编号不符时禁止套用。",
+    "steps": [
+      "只给对应编号增加精确别名，保留编号验证。",
+      "按店铺、核算日、来源页和行号增改，区分空日占位和真实流水。"
+    ],
+    "verification": "25 项测试通过，正式报表无真实流水，台账确认无数据。",
+    "report": "outputs/gk-20261223/两单核对.md"
+  },
+  {
+    "ref": "de77962b46d20be3a0500814b1b6e0de",
+    "source": "rpa_C",
+    "table": "jd_promotion_account_section_daily_data",
+    "reason": "task_not_run",
+    "gap_id": 15414,
+    "ledger": 558141,
+    "time": 1797838681,
+    "cause": "汇总回执只接受一次全量成功，忽略拆分成功的账户子批次。",
+    "applicability": "仅限目标账户集合和业务日期唯一，子批日志及账户回执完整，四个板块金额与原表一致。",
+    "steps": [
+      "核验主批与独立作业的账户并集，逐户确认无缺漏或冲突。",
+      "使用原上报器仅补任务汇总，不重复导出或修改业务明细。"
+    ],
+    "verification": "对照 5 份日志，确认 374 个账户共 1496 个组合，台账就绪。",
+    "report": "outputs/cd-repair-1221/两机修复及实测.md"
+  },
+  {
+    "ref": "e8f8ca6da51b3b203e4b0062306b9e10",
+    "source": "rpa_C",
+    "table": "pdd_sales_order_detail",
+    "reason": "task_running",
+    "gap_id": 14985,
+    "ledger": 345305,
+    "time": 1797838990,
+    "cause": "跨日订单批次没有结束摘要，单日已入库的明细未被确认为完成。",
+    "applicability": "原作业已结束，单日业务键可逐项追溯至原始断点。后续作业不得替代原日证据。",
+    "steps": [
+      "按订单及明细唯一键核实原断点，区分目标日和其他批次。",
+      "仅凭目标日的已核验证据通过原上报程序补报，不改动其他日期。"
+    ],
+    "verification": "1785 组明细全部匹配，业务表没有新增，台账已就绪。",
+    "report": "outputs/cd-repair-1221/两机修复及实测.md"
+  },
+  {
+    "ref": "b7a1cb6e4e08021a387fb41a9758112d",
+    "source": "rpa_D",
+    "table": "amazon_uk_ad_spend_record",
+    "reason": "refresh_failed:ZiniaoCliError",
+    "gap_id": 15237,
+    "ledger": 550249,
+    "time": 1798014683,
+    "cause": "英国广告入口误点隐藏控件，登录和广告页检查冲突，地区筛选标签已更名。",
+    "applicability": "仅用于已授权的官方登录流程，必须复核账号和英国站区域。平台明确凭据错误时立即停止。",
+    "steps": [
+      "按页面状态分开处理登录和广告页，过滤隐藏按钮，等待官方自动填充。",
+      "匹配新版英国筛选标签，确认区域和报表日期后再导出。"
+    ],
+    "verification": "使用有效会话，目标日 50 行的 25 个字段逐项一致，后续定时另一天也取得 50 行。过期后自动登录仍待验证。",
+    "report": "outputs/stop-live-login-1223/处理结果.md"
+  },
+  {
+    "ref": "3092b8d5a7fc629e78152c6d51d705de",
+    "source": "rpa_D",
+    "table": "temu_product_sales_management_detail_record",
+    "reason": "refresh_failed:RuntimeError",
+    "gap_id": 17544,
+    "ledger": 599865,
+    "time": 1798014192,
+    "cause": "销量页抓取到活动表头，导致商品明细定位失败。",
+    "applicability": "真实店铺与区域已核实，目标为当日销量快照。不得用当前快照代替过往缺档。",
+    "steps": [
+      "按销量表列特征定位，排除活动表头，核验分页和规格唯一性。",
+      "按官方授权页状态等待和触发已配置填充，明确凭据错误立即停止。"
+    ],
+    "verification": "有效会话下两页 18 个商品规格、14 个字段与快照一致。登录过期及旧弹窗预检未验证。",
+    "report": "outputs/stop-live-login-1223/处理结果.md"
+  },
+  {
+    "ref": "5fcffca5d4c649d66c2db8107000f3c2",
+    "source": "rpa_K",
+    "table": "pupu_city_product_daily_stat",
+    "reason": "job_failed",
+    "gap_id": 16375,
+    "ledger": 261054,
+    "time": 1798007626,
+    "cause": "日任务和整月刷新未分开处理时，后续失败上报可能导致状态覆盖。",
+    "applicability": "仅限月度入口且整月导出的范围和业务键可独立验证，不能把登录失败当成月度成功。",
+    "steps": [
+      "按任务周期区分日、月上报，核对正式导出批次和全部业务键。",
+      "核验月内每条记录来自目标导出并检查上报结果。"
+    ],
+    "verification": "复用已有修改和有效登录，69 项测试通过，49 行唯一键与该月导出一致。未确认外部定时来源或登录恢复。",
+    "report": "outputs/gk-20261223/两单核对.md"
+  }
+]

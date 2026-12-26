@@ -95,7 +95,15 @@ class RangeTests(unittest.TestCase):
             self.now+=1900
         ids=[r[0] for r in self.db.execute('select id from gap')]
         with self.db:
-            clock._record(self.db,ids,self.now-7500,'running')
+            # Test a resource recheck before the one final deadline. A genuine
+            # timeout no longer authorizes the finance review or a second round.
+            start=self.now-900
+            clock._record(self.db,ids,start,'running')
+            self.db.execute("UPDATE gap SET state='timed_out'")
+            self.db.executemany("""INSERT INTO timeout_queue
+                (gap_id,first_start,round_start,until_at,next_check,status,detail,original,updated)
+                VALUES(?,?,?,?,?,'waiting','',?,?)""",
+                [(gid,start,start,start+clock.MAX_AGE,self.now,req['ref'],self.now) for gid in ids])
         clock.sweep(self.db,self.now)
         def answer(req,p,save):
             check=req['timeout_check']
@@ -109,7 +117,9 @@ class RangeTests(unittest.TestCase):
               patch.object(d,'latest',side_effect=lambda _,g:self.rows[g['ledger']]),patch.object(d.time,'time',return_value=self.now)):
             tq.work(self.db,None,'rpa_D',d)
         self.assertFalse(self.running())
-        self.now+=1801
+        self.now+=1
+        with self.db as db:
+            db.execute('UPDATE timeout_queue SET next_check=?',(self.now,))
         with (patch.object(d,'one',return_value=None),patch.object(d,'remote_poll',side_effect=answer),
               patch.object(d,'latest',side_effect=lambda _,g:self.rows[g['ledger']]),patch.object(d.time,'time',return_value=self.now)):
             tq.work(self.db,None,'rpa_D',d)

@@ -9,7 +9,7 @@ ADMISSION_REVIEW = 10 * 60
 ADMISSION_TRACK = 30 * 60
 MAX_AGE = 24 * 3600
 QUIET = 30 * 60
-REASON = '本轮已满90分钟，等待核对原单和恢复条件'
+REASON = '同一缺口已达90分钟最终时限，禁止再次自动回补或修复，仅核实原单'
 
 
 def applies(req):
@@ -112,7 +112,7 @@ def _review_admissions(db,now):
 
 
 def expired(req, now=None):
-    until=req.get('task_deadline') or req.get('episode_until')
+    until=min((req[k] for k in ('task_deadline','episode_until') if req.get(k)),default=None)
     return bool(until and (time.time() if now is None else now)>=until)
 
 
@@ -142,9 +142,27 @@ def members(gap_id, packet):
 
 def _record(db, ids, start, basis):
     db.executemany("""INSERT INTO task_clock(gap_id,started,deadline,basis) VALUES(?,?,?,?)
-        ON CONFLICT(gap_id) DO UPDATE SET started=excluded.started,deadline=excluded.deadline,
+        ON CONFLICT(gap_id) DO UPDATE SET started=excluded.started,deadline=min(task_clock.deadline,excluded.deadline),
         basis=excluded.basis WHERE task_clock.started>excluded.started""",
         [(i,start,start+LIMIT,basis) for i in ids])
+
+
+def _inherit_open(db, where, params):
+    """Keep the earliest bounds of concurrent copies of an unresolved business scope."""
+    db.execute(f"""INSERT INTO task_clock(gap_id,started,deadline,basis,expired_at)
+        SELECT g.id,min(t.started),min(t.deadline),'same_open_scope',min(t.expired_at)
+        FROM gap g JOIN gap old ON old.identity=g.identity AND old.id<>g.id
+        JOIN task_clock t ON t.gap_id=old.id
+        WHERE g.state NOT IN ('closed','recovered') AND old.state NOT IN ('closed','recovered')
+          AND {where}
+        GROUP BY g.id
+        ON CONFLICT(gap_id) DO UPDATE SET started=min(started,excluded.started),
+            deadline=min(deadline,excluded.deadline),basis=excluded.basis,
+            expired_at=CASE WHEN expired_at IS NULL OR excluded.expired_at<expired_at
+                            THEN excluded.expired_at ELSE expired_at END
+        WHERE started>excluded.started OR deadline>excluded.deadline
+           OR (excluded.expired_at IS NOT NULL AND (expired_at IS NULL OR expired_at>excluded.expired_at))""",
+        params)
 
 
 def bind(db, gap_id, packet, now):
@@ -154,10 +172,17 @@ def bind(db, gap_id, packet, now):
         return None
     ids=members(gap_id,packet)
     marks=','.join('?' for _ in ids)
-    stored=db.execute(f"""SELECT gap_id,started,basis FROM task_clock
+    # A second ledger can appear between the admission scan and the first receipt.
+    # A standalone executor clock may have no dispatcher gap table.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gap'").fetchone():
+        _inherit_open(db,f'g.id IN ({marks})',tuple(ids))
+    stored=db.execute(f"""SELECT gap_id,started,basis,min(deadline,coalesce(expired_at,deadline)) FROM task_clock
                           WHERE gap_id IN ({marks})""",tuple(ids)).fetchall()
-    starts=[(s,b) for _,s,b in stored]
-    if req.get('task_deadline') and req.get('task_deadline')!=req.get('episode_until'):
+    starts=[(s,b) for _,s,b,_ in stored]
+    # An inherited cap can be shorter than 90 minutes. On replay it is not
+    # evidence that the actual start preceded the stored start by that margin.
+    if (req.get('task_deadline') and req.get('task_deadline')!=req.get('episode_until')
+            and not any(end<=req['task_deadline'] for *_,end in stored)):
         starts.append((req['task_deadline']-LIMIT,'saved'))
     for part in (packet,packet.get('audit'),packet.get('last_i_audit'),packet.get('last_h_audit'),
                  packet.get('last_expired_audit')):
@@ -176,17 +201,63 @@ def bind(db, gap_id, packet, now):
     if packet.get('local_started'):
         starts.append((packet['local_started'],'local_claim'))
     cap=db.execute(f'SELECT min(until_at) FROM timeout_queue WHERE gap_id IN ({marks})',tuple(ids)).fetchone()[0]
+    if req.get('episode_until'):
+        cap=min(cap,req['episode_until']) if cap else req['episode_until']
     if cap is not None:
         req['episode_until']=cap
     if not starts:
         return None
     start,basis=min(starts,key=lambda x:x[0])
-    if len(stored)!=len(ids) or any(s>start for _,s,_ in stored):
+    if len(stored)!=len(ids) or any(s>start for _,s,_,_ in stored):
         _record(db,ids,start,basis)
-    req['task_deadline']=min(start+LIMIT,cap) if cap else start+LIMIT
-    if cap and cap<start+LIMIT and (not stored or any(s!=start for _,s,_ in stored) or len(stored)!=len(ids)):
-        db.execute(f'UPDATE task_clock SET deadline=min(deadline,?) WHERE gap_id IN ({marks})',(cap,*ids))
+    bound=min([start+LIMIT]+[end for *_,end in stored])
+    req['task_deadline']=min(bound,cap) if cap else bound
+    if req['task_deadline']<start+LIMIT:
+        db.execute(f'UPDATE task_clock SET deadline=min(deadline,?) WHERE gap_id IN ({marks})',
+                   (req['task_deadline'],*ids))
     return req['task_deadline']
+
+
+def fixed_wait(result, ledger, table):
+    """Only a C fixed collector's explicit pre-launch resource refusal qualifies."""
+    if not isinstance(result, dict):
+        return False
+    marker = result.get('cd_execution')
+    if not isinstance(marker, dict) or marker.get('version') != 'cd-fixed-2' or marker.get('peer') != 'rpa_C':
+        return False
+    if (result.get('status') != 'wait' or result.get('started') is not False
+            or result.get('source_type') != 'rpa_C'
+            or result.get('reason') not in (
+                '原定时任务、档案或业务锁占用，未启动', '原任务锁已占用，未启动',
+                '原定时任务或业务锁占用，执行器拒绝启动', '拼多多业务锁或原进程仍在使用，未启动')
+            or not all(result.get(k) is True for k in (
+                'confirmed_not_started', 'production_unchanged', 'observation_only'))
+            or any(result.get(k) for k in ('repair_used', 'code_changes', 'deployment_pending',
+                                           'scheduled_run_id', 'task_id', 'pending_write'))
+            or _execution_evidence(result) or in_flight(result)):
+        return False
+    targets = marker.get('targets')
+    return (ledger and table and result.get('ledger_id') == ledger and result.get('table') == table
+            and isinstance(targets, list) and any(isinstance(t, dict)
+            and t.get('ledger_id') == ledger and t.get('table') == table
+            and all(t.get(k) == result.get(k) for k in (
+                'business_day', 'account_id', 'account_name', 'job_code')) for t in targets))
+
+
+def discard_wait_clock(db, gap, flight, req, result):
+    """Undo only this submission's provisional timer, in the verdict transaction."""
+    if (req.get('source') != 'rpa_C' or req.get('phase') != 'execute'
+            or req.get('cd_direct') != 'cd-fixed-2' or req.get('episode_until')
+            or gap['attempts'] or not req.get('ref') or result.get('ref') != req['ref']
+            or 'created' not in flight.keys() or not flight['created']
+            or not fixed_wait(result, gap['ledger'], gap['tbl'])):
+        return
+    gid = gap['id']
+    if db.execute('SELECT 1 FROM timeout_queue WHERE gap_id=?', (gid,)).fetchone():
+        return
+    db.execute("""DELETE FROM task_clock WHERE gap_id=? AND started>=?
+                  AND expired_at IS NULL AND basis IN ('running','first_terminal_observation')""",
+               (gid, flight['created']))
 
 
 def migrate(db,now):
@@ -195,6 +266,16 @@ def migrate(db,now):
     """
     with db:
         db.execute('BEGIN IMMEDIATE')
+        # Legacy readiness checks deleted the first clock and allowed new rounds.
+        # Restore the earliest start before binding any old in-flight receipt.
+        db.execute("""INSERT INTO task_clock(gap_id,started,deadline,basis)
+            SELECT q.gap_id,q.first_start,min(q.first_start+?,q.until_at),'original_timeout'
+            FROM timeout_queue q JOIN gap g ON g.id=q.gap_id
+            WHERE g.state NOT IN ('closed','recovered')
+                OR EXISTS (SELECT 1 FROM dispatch d WHERE d.gap_id=q.gap_id)
+            ON CONFLICT(gap_id) DO UPDATE SET started=min(started,excluded.started),
+                deadline=min(deadline,excluded.deadline),basis=excluded.basis
+            WHERE started>excluded.started OR deadline>excluded.deadline""",(LIMIT,))
         for gap_id,ended,raw in db.execute("""SELECT g.id,h.ended,h.evidence FROM gap g
                 JOIN history h ON h.gap_id=g.id LEFT JOIN task_clock t ON t.gap_id=g.id
                 WHERE t.gap_id IS NULL AND (g.source GLOB 'rpa_[B-Z]' OR g.source='api')
@@ -204,6 +285,9 @@ def migrate(db,now):
             result=proof.get('result') or {}
             if not isinstance(result,dict):
                 result={}
+            if (not proof.get('last_agent_timeout')
+                    and fixed_wait(result, result.get('ledger_id'), result.get('table'))):
+                continue
             ev=result.get('evidence')
             timeout=proof.get('last_agent_timeout') or {}
             if timeout.get('session') and timeout.get('turn') and 0<(timeout.get('since') or 0)<=ended:
@@ -221,20 +305,14 @@ def sweep(db,now):
     from unknown_watch import work_days
     days=work_days(now)
     with db:
+        # Repeated entries for the same still-open business scope share a budget.
+        # A genuine recovery closes the episode and allows a later new failure.
+        _inherit_open(db,"g.state IN ('waiting','assigned','uncertain','timed_out','review','blocked') "
+                         "AND substr(json_extract(g.payload,'$.reported_at'),1,10) IN (?,?)",days)
         if db.execute('SELECT 1 FROM task_clock WHERE expired_at IS NULL AND deadline<=? LIMIT 1',(now,)).fetchone():
             count=db.execute('UPDATE task_clock SET expired_at=? WHERE expired_at IS NULL AND deadline<=?',
                              (now,now)).rowcount
             logging.info('Whole-task deadline reached for %d gap(s)',count)
-        # Repeated entries for the same still-open business scope share a budget.
-        # A genuine recovery closes the episode and allows a later new failure.
-        dup=db.execute("""SELECT g.id,min(t.started) FROM task_clock t JOIN gap old ON t.gap_id=old.id
-            JOIN gap g ON g.identity=old.identity
-            LEFT JOIN task_clock cur ON cur.gap_id=g.id
-            WHERE g.state='waiting' AND old.state NOT IN ('closed','recovered')
-              AND substr(json_extract(g.payload,'$.reported_at'),1,10) IN (?,?)
-              AND (cur.started IS NULL OR cur.started>t.started) GROUP BY g.id""",days).fetchall()
-        for gid,start in dup:
-            _record(db,[gid],start,'same_open_scope')
         _review_admissions(db,now)
         # Keep the original receipt and unique table reservation for late
         # reconciliation, but never consume an execution seat after expiry.
@@ -269,7 +347,12 @@ def tracking_guards(db,row,req=None):
     return tracking_scope.guards(tracking_scope.snapshot(db),req or tracking_scope.preview(row))
 
 
+def admission_blocked(key):
+    """The same exclusion applies before candidate ranking and inside the reservation lock."""
+    return f"""EXISTS(SELECT 1 FROM task_clock WHERE gap_id={key} AND (deadline<=? OR expired_at IS NOT NULL))
+        OR EXISTS(SELECT 1 FROM timeout_queue WHERE gap_id={key} AND
+        (until_at<=? OR status NOT IN ('ready','running','resolved')))"""
+
+
 def due(db,gap_id,now):
-    return bool(db.execute("""SELECT 1 FROM task_clock WHERE gap_id=? AND deadline<=?
-        UNION ALL SELECT 1 FROM timeout_queue WHERE gap_id=? AND
-        (until_at<=? OR status NOT IN ('ready','running','resolved'))""",(gap_id,now,gap_id,now)).fetchone())
+    return bool(db.execute('SELECT '+admission_blocked('?'),(gap_id,now,gap_id,now)).fetchone()[0])

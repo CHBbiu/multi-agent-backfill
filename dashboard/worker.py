@@ -8,14 +8,14 @@ import re
 import subprocess
 import sys
 from contextlib import closing, contextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from uuid import uuid4
 
 import pymysql
 from native_backfill import (
-    C_SOURCE, NativeError, allowed_scope, checked_scope, native_route, original_count,
+    C_SOURCE, NativeError, allowed_scope, backfill_end, checked_scope, child_deadline, native_route, original_count,
 )
 from routes import JD_LOGISTICS, PDD_CASH, ROUTES, VIP, XHS, route_for
 import pdd_backfill
@@ -200,9 +200,40 @@ def pulse(conn, worker_id, config, stage):
               stage, None, config['source'])
 
 
+def _job_end(job):
+    end = min(job.get('_backfill_end', float('inf')), backfill_end())
+    spec = job.get('native_spec')
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError:
+            spec = None  # claim_native owns validation and the review receipt
+    if not isinstance(spec, dict):
+        spec = {}
+    for value in (job.get('task_deadline'), spec.get('task_deadline'), spec.get('backfill_not_after')):
+        if value is not None:
+            if isinstance(value,str):
+                dt = datetime.fromisoformat(value)
+                if dt.utcoffset() is None:
+                    raise NativeError('回补截止时间缺少时区')
+                value = dt.timestamp()
+            import math
+            if not math.isfinite(value):
+                raise NativeError('回补截止时间无效')
+            end = min(end, value)
+    return end
+
+
 def _set_running(conn, job, worker_id):
+    if '_backfill_end' not in job:
+        job['_backfill_end'] = _job_end(job)
+        previous = job.get('started_at')
+        if isinstance(previous, datetime):
+            if previous.tzinfo is None:  # UTC_TIMESTAMP(3) in the task database
+                previous = previous.replace(tzinfo=timezone.utc)
+            job['_backfill_end'] = min(job['_backfill_end'], previous.timestamp() + 5400)
     execute(conn, f'''UPDATE {JOB_TABLE} SET state='RUNNING', worker_id=%s,
-        baseline_batch=%s, baseline_reported=%s, started_at=UTC_TIMESTAMP(3),
+        baseline_batch=%s, baseline_reported=%s, started_at=COALESCE(started_at,UTC_TIMESTAMP(3)),
         update_at=UTC_TIMESTAMP(3) WHERE id=%s''',
         (worker_id, job.get('baseline_batch'), job.get('baseline_reported'), job['id']))
 
@@ -334,11 +365,16 @@ def reconcile_interrupted(conn, config):
 
 
 def run_child(conn, worker_id, config, job):
-    deadline = monotonic() + 90 * 60
+    end = _job_end(job)
+    job['_backfill_end'] = end
+    deadline = monotonic() + min(90 * 60, end - time())
     plan = job.get('native')
     args = [str(config['python']), str(Path(__file__).with_name('native_backfill.py'))] if plan else command(
         config, job['shop_code'], job['period'], route=job['route'], request_id=job['id'])
+    if min(deadline - monotonic(), end - time()) <= 0:
+        return None, True
     process = subprocess.Popen(args, cwd=config['root'],
+                               env=dict(os.environ, BACKFILL_NOT_AFTER=child_deadline(end)),
                                stdin=subprocess.PIPE if plan else subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     if plan:
@@ -348,9 +384,9 @@ def run_child(conn, worker_id, config, job):
             process.stdin.close()
     while True:
         try:
-            return process.wait(timeout=max(0, min(12, deadline - monotonic()))), False
+            return process.wait(timeout=max(0, min(12, deadline - monotonic(), end - time()))), False
         except subprocess.TimeoutExpired:
-            if monotonic() >= deadline:
+            if monotonic() >= deadline or time() >= end:
                 process.terminate()
                 process.wait(timeout=30)
                 return process.returncode, True

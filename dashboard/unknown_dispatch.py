@@ -28,14 +28,15 @@ from unknown_agent import (
     remote_failure, remote_poll, request, uses_i_login_repair, uses_taobao_receiver,
     TransportSizeError, heat_wave_verification,
 )
-from agent_check import AgentError, review_failed_case
+from agent_check import AgentError
 from i_production import (JUGUANG_AGREEMENT_POLICY, PEER as I_PEER, PROTOCOL as I_PROTOCOL,
                           SOURCE as I_SOURCE, ledger_account_key)
 from native_backfill import NativeError, validate_plan
 from storage import TARGET_DB, get_worker, overlapping_backfill, queue_admission, today
 from storage import release_auto_hold as release
 from routes import C_JD_ADS, collection_excluded, ledger_account_id, route_for
-from solution_memory import case_payload, flush_outbox, lookup
+from solution_memory import flush_outbox
+import repair_dispatch
 from unknown_watch import observe
 from unknown_watch import WORK_INTAKE, work_days
 import wis_vn_profile_recovery as wis_vn_profile
@@ -66,11 +67,13 @@ import i_runs
 import executor_policy
 import executor_watch
 import task_budget
+import hold_reconcile
 import tracking_scope
 import timeout_queue
 import observation_gate
 import window_review
 import j_uu
+import j_prepared
 import i_result
 import i_watchdog
 import i_dispatch_slots as i_slots
@@ -147,9 +150,78 @@ def held(conn, gap, row, job, phase='check', *, i_peer=None, h_peer=None, h_peer
     return True
 
 
+def record_admission_event(db, gap_id, stage, *, ref='', attempt=None, outcome='',
+                           reason_code='', blocker_ref='', evidence=None, next_probe=None,
+                           created=None):
+    """Append one idempotent control-plane event for a backfill admission.
+
+    ``dispatch`` remains the live reservation. This table is deliberately append-only
+    so deleting a completed reservation can never erase the fact that it was admitted.
+    The unique key is gap/ref/attempt/stage. A repeated write for the same
+    lifecycle event is ignored, so retrying a dispatcher cycle cannot duplicate
+    a start or terminal transition. The first evidence for that event is kept.
+    """
+    if attempt is None:
+        row = db.execute('SELECT attempts FROM gap WHERE id=?', (gap_id,)).fetchone()
+        attempt = int(row[0]) if row else 0
+    if evidence is None:
+        evidence = {}
+    if not isinstance(evidence, str):
+        evidence = json.dumps(evidence, ensure_ascii=False, default=str)
+    db.execute('''INSERT OR IGNORE INTO admission_event
+        (gap_id,ref,attempt,stage,outcome,reason_code,blocker_ref,evidence,next_probe,created)
+        VALUES(?,?,?,?,?,?,?,?,?,?)''',
+        (gap_id, ref or '', int(attempt), stage, outcome or '', reason_code or '',
+         blocker_ref or '', evidence, next_probe, created if created is not None else time.time()))
+
+
+def _active_ref(db, gap_id):
+    row = db.execute('SELECT id FROM dispatch WHERE gap_id=? ORDER BY created DESC LIMIT 1',
+                     (gap_id,)).fetchone()
+    return row[0] if row else ''
+
+
+def record_receipt_events(db, gap, ref, receipt):
+    """Translate durable receipt fields into idempotent admission events."""
+    if receipt.get('submission_started') is True:
+        record_admission_event(db, gap['id'], 'delivery_sent', ref=ref,
+                               outcome='submission_started',
+                               evidence={'submission_started': True})
+    if receipt.get('request_id') or receipt.get('session') or receipt.get('accepted') is True:
+        record_admission_event(db, gap['id'], 'accepted', ref=ref,
+                               outcome='accepted', evidence={key: receipt.get(key)
+                               for key in ('request_id', 'session', 'accepted') if receipt.get(key)})
+    result = receipt.get('result')
+    if not isinstance(result, dict):
+        return
+    if result.get('started') is True and result.get('run_id'):
+        record_admission_event(db, gap['id'], 'started', ref=ref,
+                               outcome='started', evidence={'run_id': result.get('run_id'),
+                                                            'source': result.get('source_type')})
+    elif result.get('started') is False:
+        reason_code = str(result.get('reason_code') or result.get('access_failure')
+                          or result.get('reason') or 'started_false')
+        record_admission_event(db, gap['id'], 'no_start', ref=ref,
+                               outcome='no_start', reason_code=reason_code,
+                               evidence={'status': result.get('status'),
+                                         'confirmed_not_started': result.get('confirmed_not_started') is True})
+
+
 def change(db,gap,state,reason='',delay=0):
+    cleaned = clean_reason(reason)
     db.execute("UPDATE gap SET state=?,detail=?,due=? WHERE id=? AND state NOT IN ('recovered','closed')",
-               (state,clean_reason(reason),time.time()+delay,gap['id']))
+               (state,cleaned,time.time()+delay,gap['id']))
+    if state == 'assigned':
+        record_admission_event(db, gap['id'], 'dispatch_created', ref=_active_ref(db, gap['id']),
+                               outcome='assigned', evidence={'state': state})
+    elif state in {'blocked', 'waiting', 'uncertain'}:
+        record_admission_event(db, gap['id'], 'blocked', ref=_active_ref(db, gap['id']),
+                               outcome=state, reason_code=state,
+                               evidence={'reason': cleaned, 'delay': delay},
+                               next_probe=time.time()+delay if delay else None)
+    elif state in {'closed', 'recovered', 'timed_out'}:
+        record_admission_event(db, gap['id'], 'terminal', ref=_active_ref(db, gap['id']),
+                               outcome=state, evidence={'reason': cleaned})
 
 
 API_SCOPE_COLUMNS = {
@@ -178,6 +250,8 @@ def account_names(row):
 
 
 def account_matches(conn, row, plan, route, api_job):
+    if j_prepared.exact_label(row,plan):
+        return True
     if row.get('source_type')=='rpa_J' and j_uu.mapping(row,plan):
         return True
     account_id = ledger_account_id(row)
@@ -268,6 +342,10 @@ def plan_ok(conn,row,plan,*,receipt_scope=None,verification_only=False):
                     'shop_id' if tiktok_shop_id else 'shop_name', 'order_local_date')
     elif (row['source_type'], row['job_code']) == ('rpa_H', 'taobao-affiliate-order-daily'):
         expected = (TARGET_DB, 'taobao_affiliate_order_detail', 'shop_name', 'query_end_date')
+    elif j_prepared.exact_label(row,plan):
+        # J's collector config names Marketing as the source. Both mid-database
+        # tables are distribution targets and cannot validate the source job.
+        expected = ('d_root_project_marketing_db',j_prepared.MATERIALS,'account_name','report_end_date')
     else:
         expected = None
     if expected is not None and tuple(names) != expected:
@@ -325,6 +403,8 @@ def verify(conn,row,plan,result):
                 and i_batch_verification.check_realtime(conn,row,plan,result))
     if not plan_ok(conn,row,plan,verification_only=row['source_type'] in ('rpa_H', I_SOURCE)):
         return False
+    if j_prepared.exact_label(row,plan):
+        return status=='success' and j_prepared.verify_snapshot(conn,row,plan,result,sys.modules[__name__])
     batch_check = i_batch_verification.check(conn, row, plan, result)
     if batch_check is not None:
         return batch_check
@@ -803,14 +883,28 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
         return now+slot['required_seconds']<=datetime.fromisoformat(slot['end']).timestamp()
     db.create_function('appointment_due',2,appointment_due)
     tracked=tracking_scope.snapshot(db)
-    db.create_function('tracking_allowed',1,lambda payload: not tracked or
-                       tracking_scope.guards(tracked,tracking_scope.preview(json.loads(payload))) is not None)
+    tracking_rejections=[]
+    def tracking_allowed(payload):
+        if not tracked:
+            return True
+        candidate=json.loads(payload)
+        decision=tracking_scope.guard_decision(tracked,tracking_scope.preview(candidate))
+        if decision.kind == tracking_scope.DIFFERENT:
+            return True
+        tracking_rejections.append((candidate,decision))
+        return False
+    db.create_function('tracking_allowed',1,tracking_allowed)
     # Give an overdue receipt a turn after three other I phases. A stream of
     # fresh failures must not keep already collected batches out of verification.
     recent = db.execute("""SELECT h.phase FROM history h JOIN gap g ON g.id=h.gap_id
         WHERE g.source='rpa_I' ORDER BY h.ended DESC,h.rowid DESC LIMIT 3""").fetchall()
     audit_turn = not any(r[0] == 'delivery_audit' for r in recent)
     params.append(now - 6 * COOLDOWN if audit_turn else -1)
+    if automatic and not pilot:
+        # Keep expired follow-ups out of the bounded candidate page. Original
+        # requests still have their independent read-only tracking path.
+        scope += f" AND NOT ({task_budget.admission_blocked('g.id')})"
+        params[-1:-1] = (now,now)
     rows=db.execute(f"""SELECT g.*, {READY_DELIVERY} AS delivery_ready FROM eligible_gap g WHERE due<=?
         AND NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.gap_id=g.id OR
             (d.scope=lower(substr(g.tbl,instr(g.tbl,'.')+1)) AND d.machine!='tracking:'||d.id))
@@ -842,18 +936,59 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
             h.id=(SELECT h2.id FROM history h2 WHERE h2.gap_id=g.id ORDER BY h2.ended DESC,h2.rowid DESC LIMIT 1)
             AND (json_type(h.evidence,'$.plan')='object'
                 OR json_extract(h.evidence,'$.confirmed_defect')=1
-                OR json_extract(h.evidence,'$.preflight_repair')=1)) THEN 0 ELSE 1 END, due,id LIMIT 90""",params).fetchall()
+            OR json_extract(h.evidence,'$.preflight_repair')=1)) THEN 0 ELSE 1 END, due,id LIMIT 90""",params).fetchall()
+    if tracking_rejections:
+        with db:
+            for candidate,decision in tracking_rejections:
+                ledger = candidate.get('id') if isinstance(candidate, dict) else None
+                blocked = (db.execute("SELECT id FROM gap WHERE ledger=? AND state NOT IN ('recovered','closed')",
+                                     (ledger,)).fetchone() if ledger is not None else None)
+                if blocked:
+                    record_admission_event(
+                        db, blocked['id'], 'blocked',
+                        outcome='blocked_hard' if decision.kind == tracking_scope.SAME else 'pending_probe',
+                        reason_code=decision.reason_code,
+                        blocker_ref=decision.blocker_ref or 'tracking_scope',
+                        evidence={'source': candidate.get('source_type'),
+                                  'table': candidate.get('table_name'),
+                                  'reason': decision.reason_code,
+                                  'missing': list(decision.missing)},
+                        next_probe=now + COOLDOWN)
     occupied={r['machine'] for r in db.execute('SELECT machine FROM dispatch')}
     for gap in rows:
+        with db:
+            record_admission_event(db, gap['id'], 'admission_attempt',
+                                   evidence={'source': gap['source'], 'table': gap['tbl'],
+                                             'due': gap['due']})
         if automatic and not pilot and task_budget.due(db,gap['id'],now):
+            with db:
+                record_admission_event(db, gap['id'], 'blocked', outcome='pending_probe',
+                                       reason_code='task_budget_not_due',
+                                       evidence={'source': gap['source']},
+                                       next_probe=now + COOLDOWN)
             continue
         if gap['source'] == I_SOURCE:
             if not can_try_i(gap['payload'],gap['delivery_ready']):
+                with db:
+                    record_admission_event(db, gap['id'], 'blocked', outcome='pending_probe',
+                                           reason_code='i_slot_unavailable',
+                                           evidence={'source': gap['source'], 'table': gap['tbl']},
+                                           next_probe=now + COOLDOWN)
                 continue
         elif gap['source'] in busy_h:
             if not can_try_h(gap['source'],gap['payload'],gap['delivery_ready']):
+                with db:
+                    record_admission_event(db, gap['id'], 'blocked', outcome='pending_probe',
+                                           reason_code='h_slot_unavailable',
+                                           evidence={'source': gap['source'], 'table': gap['tbl']},
+                                           next_probe=now + COOLDOWN)
                 continue
         elif gap['source'] in occupied:
+            with db:
+                record_admission_event(db, gap['id'], 'blocked', outcome='blocked_hard',
+                                       reason_code='source_slot_occupied',
+                                       evidence={'source': gap['source'], 'table': gap['tbl']},
+                                       next_probe=now + COOLDOWN)
             continue
         row=json.loads(gap['payload'])
         delivery_ready = gap['delivery_ready']
@@ -903,9 +1038,16 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
                     gap=db.execute('SELECT * FROM eligible_gap WHERE id=?',(gap['id'],)).fetchone()
                     if not gap or gap['state']!='waiting':
                         continue
-        previous=db.execute('SELECT evidence FROM history WHERE gap_id=? ORDER BY ended DESC,rowid DESC LIMIT 1',
+        prior_record=db.execute('SELECT evidence,id,phase FROM history WHERE gap_id=? ORDER BY ended DESC,rowid DESC LIMIT 1',
                             (gap['id'],)).fetchone()
-        previous=json.loads(previous[0]) if previous else {}
+        previous=json.loads(prior_record[0]) if prior_record else {}
+        if (prior_record and not delivery_ready and gap['source']=='rpa_J'
+                and prior_record['phase']=='prepare_repair' and not previous.get('prepared_for')
+                and (previous.get('result') or {}).get('status')=='prepared'):
+            origin=request(row,'prepare_repair',prior_record['id'],previous)
+            corrected=j_prepared.recovered(previous,origin,row,conn,sys.modules[__name__],gap['attempts'])
+            if corrected:
+                previous=corrected
         if not delivery_ready and executor_policy.pause(row,previous):
             with db:
                 change(db,gap,'blocked',executor_policy.pause_reason(row))
@@ -1098,8 +1240,14 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
                 continue
             if not tracking_scope.reserve(db,req):
                 continue
+            if automatic and not pilot and task_budget.applies(req):
+                req['clock_episode']='gap-'+str(gap['id'])
             added=db.execute("""INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?,?,?,?)""",
                 (ref,gap['id'],slot,scope,phase,json.dumps({'req':req},ensure_ascii=False),now))
+            if added.rowcount:
+                record_admission_event(db, gap['id'], 'dispatch_created', ref=ref,
+                                       outcome='reserved', evidence={'machine': slot,
+                                           'scope': scope, 'phase': phase})
             if added.rowcount and current['state']=='waiting':
                 change(db,gap,'assigned')
         if not added.rowcount:
@@ -1256,9 +1404,14 @@ def enqueue_h_recovery(db, now, *, defer_d=False):
                        delivery=dict(ref=evidence.get('owner_ref') or item['prior'] or 'gap-'+str(item['id'])))
             slot=h_slots.choose(db,req)
             if slot:
-                db.execute('INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?,?,?,?)',
+                added = db.execute('INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?,?,?,?)',
                            (ref,item['id'],slot,item['tbl'].split('.')[-1].lower(),'delivery_audit',
                             json.dumps({'req':req},ensure_ascii=False),now))
+                if added.rowcount:
+                    record_admission_event(db, item['id'], 'dispatch_created', ref=ref,
+                                           outcome='reserved', evidence={'machine': slot,
+                                                                         'scope': item['tbl'].split('.')[-1].lower(),
+                                                                         'phase': 'delivery_audit'})
                 return
 
 
@@ -1269,6 +1422,7 @@ def complete_delivery_audit(db, conn, flight, gap, req, result, row, now, *, fin
     followup, attempts, due = 'blocked', gap['attempts'], now
     poll_after = now + REMOTE_RETRY_INTERVAL
     evidence = dict(req['previous'], result=result)
+    repair_dispatch.remember_lookup(req, evidence)
     if runs is None:
         if result.get('status') == 'wait':
             state, followup, due = 'waiting', 'ready', max(gap['due'], now + COOLDOWN)
@@ -1344,7 +1498,12 @@ def complete_delivery_audit(db, conn, flight, gap, req, result, row, now, *, fin
                    (flight['id'], gap['id'], req['phase'], json.dumps(evidence,ensure_ascii=False), now))
         db.execute('UPDATE gap SET state=?,attempts=?,due=?,detail=? WHERE id=?',
                    (state, attempts, due, details, gap['id']))
+        if state not in {'waiting', 'review', 'uncertain'}:
+            record_admission_event(db, gap['id'], 'terminal', ref=flight['id'],
+                                   outcome=state, evidence={'reason': details})
         db.execute('DELETE FROM dispatch WHERE id=?', (flight['id'],))
+        record_admission_event(db, gap['id'], 'released', ref=flight['id'],
+                               outcome='released', evidence={'state': state})
 
 
 def terminal_i_login(req, result):
@@ -1422,6 +1581,9 @@ def complete(db,conn,flight,gap,req,result,*,verify_until=0,finance=False):
             and result.get('ref') in (None,req['ref'])):
         result = dict(result,status='blocked',confirmed_not_started=True)
     result = login_outcome(req, result)
+    original_result=result
+    if req['source']=='rpa_J' and req['phase']=='prepare_repair' and row:
+        result=j_prepared.candidate(req,result,row,sys.modules[__name__]) or result
     status=result.get('status') if isinstance(result,dict) else 'uncertain'
     current_plan, scope_errors = normalize_plan(result)
     previous=req['previous']
@@ -1433,7 +1595,9 @@ def complete(db,conn,flight,gap,req,result,*,verify_until=0,finance=False):
     started=result.get('started') is True and bool(result.get('run_id')) and result.get('terminal') is True
     executing=req['phase'] in {'execute','repair'} or (req['phase']=='check' and started)
     attempts=gap['attempts']+int(started and executing)
-    evidence=dict(previous,result=result,project=req.get('project',False))
+    evidence=dict(previous,result=original_result,project=req.get('project',False))
+    if result is not original_result:
+        evidence['patch_reason_source']='result.solution.cause'
     evidence.pop('source_turn', None)
     if req.get('source_turn') and status != 'uncertain':
         evidence['source_turn'] = req['source_turn']
@@ -1590,6 +1754,13 @@ def complete(db,conn,flight,gap,req,result,*,verify_until=0,finance=False):
                         delay=max(delay,until.timestamp()-now)
                 except (ValueError,TypeError):
                     pass
+    elif (req['source']=='rpa_J' and req['phase']=='execute' and not modified
+          and not previous.get('patch') and not previous.get('inplace_fix') and repairs<2
+          and repair_transition.slider_failure(req,result)
+          and not repair_deferred(row,evidence,'prepare_repair')):
+        # J retains its original prepare/repair protocol and access restrictions.
+        evidence.update(slider_repair=True,preflight_repair=True,repair_attempts=repairs)
+        state,delay='waiting',repair_transition.slider_delay(result,now)
     elif status == 'blocked' and not started and req.get('indexed_since') and newer_report(row, req):
         state = 'waiting'
         reason = '原请求未启动，按最新上报重新核对，保留原等待时间'
@@ -1738,6 +1909,9 @@ def complete(db,conn,flight,gap,req,result,*,verify_until=0,finance=False):
         else:
             state='blocked'
             reason='隔离修复回执纠正次数已用完，未部署，需核对原始凭证'
+    elif req['source']=='rpa_J' and req['phase']=='prepare_repair' and status=='prepared':
+        state='blocked'
+        reason='候选版未通过原单校验，需核对隔离目录、根因、版本与三项测试凭证，未批准执行'
     elif req['phase'] in {'execute','repair'} and result.get('receipt_only') is True and result.get('started') is False:
         state, delay = 'waiting', COOLDOWN
         for key in ('plan','plan_errors','plan_corrections'):
@@ -1822,7 +1996,7 @@ def complete(db,conn,flight,gap,req,result,*,verify_until=0,finance=False):
     if result.get('retryable') is not True:
         evidence.pop('retry_phase_count', None)
     if state=='waiting' and not started and not access and not heat_wave_verification(req) and not modified:
-        delay=timeout_queue.schedule_delay(result,now,delay)
+        delay=timeout_queue.schedule_delay(result,now,delay,req)
     if observed:
         delay = max(delay, max(ended for _, ended in observed.values()) + COOLDOWN - now)
     # Idempotent release and a locally atomic receipt/counter transition.
@@ -1851,21 +2025,11 @@ def complete(db,conn,flight,gap,req,result,*,verify_until=0,finance=False):
             db.execute('INSERT OR REPLACE INTO repair_cache VALUES(?,?,?)',
                        (defect_signature(row,evidence['defect_evidence']),req['ref'],
                         json.dumps(result,ensure_ascii=False)))
-        if req.get('shared_solution_lookup'):
-            evidence['shared_solution_lookup']=req['shared_solution_lookup']
-            evidence['shared_case_ids']=[case['case_id'] for case in req.get('shared_solutions',[])]
-        for key in ('solution_review', 'failure_case_review'):
-            if key in req:
-                evidence[key] = req[key]
+        repair_dispatch.remember_lookup(req, evidence)
         if state=='closed' and verified:
             evidence['plan'] = normalize_plan(plan)[0]
             if finance and status=='completed' and not req.get('pilot'):
                 receipts.record_auto(db, gap['id'], plan, row, result, now, finance)
-        if state=='closed' and executing and started and status=='completed':
-            case=case_payload(dict(req,previous=evidence) if owner else req,result,row)
-            if case:
-                db.execute('INSERT OR IGNORE INTO solution_outbox(ref,ledger,payload,due) VALUES(?,?,?,?)',
-                           (req['ref'],gap['ledger'],json.dumps(case,ensure_ascii=False),now))
         if owner and state=='closed' and verified:
             evidence['h_final_verified' if is_h else 'i_final_verified']=True
         db.execute('INSERT INTO history VALUES(?,?,?,?,?)',(flight['id'],gap['id'],actual_phase,
@@ -1876,7 +2040,13 @@ def complete(db,conn,flight,gap,req,result,*,verify_until=0,finance=False):
             # An operator retried a previously alerted gap and obtained a new production outcome.
             db.execute('''UPDATE gap SET notified=NULL WHERE id=? AND notified IN
                 (SELECT id FROM notification WHERE receipt IS NOT NULL)''',(gap['id'],))
+        if state not in {'waiting', 'review', 'uncertain'}:
+            record_admission_event(db, gap['id'], 'terminal', ref=flight['id'],
+                                   outcome=state, evidence={'reason': reason,
+                                                             'started': started})
         db.execute('DELETE FROM dispatch WHERE id=?',(flight['id'],))
+        record_admission_event(db, gap['id'], 'released', ref=flight['id'],
+                               outcome='released', evidence={'state': state})
         if owner and state=='blocked':
             # Persist the final work item together with the last attempt. A restart or
             # midnight must not lose it. notify() rechecks the actual ledger before sending.
@@ -2098,6 +2268,10 @@ def run_flight(db,conn,flight,*,automatic=False,finance=False):
     if automatic and db.execute('SELECT 1 FROM task_clock WHERE gap_id=? AND deadline<=?',
                                 (flight['gap_id'],time.time())).fetchone():
         task_budget.sweep(db,time.time())
+        try:
+            hold_reconcile.after_poll(db,conn,flight['id'],sys.modules[__name__])
+        except Exception:
+            logging.exception('Deferred hold reconciliation for %s',flight['id'])
 
 
 def ended_at_timeout(db, gap, receipt):
@@ -2238,6 +2412,10 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             if not db.execute('UPDATE dispatch SET receipt=? WHERE id=? AND receipt=?',
                               (updated,flight['id'],flight['_snapshot'])).rowcount:
                 raise executor_watch.Superseded
+            try:
+                record_receipt_events(db, gap, flight['id'], data)
+            except sqlite3.Error:
+                logging.exception('Admission event write deferred for %s', flight['id'])
         flight['_snapshot']=updated
     if task_budget.expired(req) and not receipt.get('task_expired'):
         receipt['task_expired']=time.time()
@@ -2257,16 +2435,6 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             req['phase_receipt'] = cd_handoff.phase_receipt(receipt)
         if 'source_turn' in receipt:
             req['source_turn'] = receipt['source_turn']
-        if 'solution_review' in receipt:
-            req['solution_review'] = receipt['solution_review']
-        if (not req.get('_tracking_only') and not task_budget.expired(req) and not owner_budget(req) and req['phase'] in {'execute', 'repair'} and result.get('status') in {'failed', 'blocked'}
-                and not result.get('confirmed_not_started') and 'failure_case_review' not in req):
-            context = review_failed_case(req['source'], req['scope']['table'],
-                                         result.get('reason_code') or req['reason'], req['ref'], scope=req['scope'])
-            req['failure_case_review'] = {'status': context['status'],
-                                          'case_ids': [case['case_id'] for case in context['cases']],
-                                          'review': context.get('review')}
-            save(receipt)
         outcome=complete(db,conn,flight,gap,req,result,
                  verify_until=receipt.get('result_at',0)+VERIFICATION_GRACE,finance=finance)
         if outcome in ('git_repair_audit','owner_audit'):
@@ -2400,9 +2568,6 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             # A replacement review must establish its own resource evidence.
             receipt.pop('resource_exit',None)
             audit['ref']=uuid4().hex
-            if not owner_budget(req):
-                matches = lookup(dict(req, ref=audit['ref']), related=True)
-                audit.update(shared_solution_lookup=matches['status'], shared_solutions=matches['cases'])
             save(receipt)
         project = req.get('project', False) or req['phase'] == 'repair'
         if req['source'] == I_SOURCE:
@@ -2444,9 +2609,6 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             audit_req['original_request_id']=receipt['request_id']
         if delivery_audit and i_result.active(req):
             audit_req.update(original_ref=req['delivery']['ref'],delivery=req['delivery'])
-        for key in ('shared_solution_lookup', 'shared_solutions'):
-            if key in audit:
-                audit_req[key] = audit[key]
         if 'deadline' not in audit:
             timeout = local_timeout('audit') + LOCAL_RECEIPT_GRACE if req['source'] == 'api' else remote_timeout('audit')
             audit['deadline'] = time.time() + timeout
@@ -2513,7 +2675,8 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
                  (i_result.pending_deployment(answer) or i_result.pending_deployment(receipt['result'])
                   or not has_audit_evidence(answer.get('evidence'))))):
             answer=dict(status='uncertain',reason='超时原单缺少生产未启动或未变更的证据')
-        original_run = receipt['result'].get('run_id')
+        original_result = receipt['result']
+        original_run = original_result.get('run_id')
         if ((req.get('range_batch') or req.get('paired_batch')) and original_run and
                 str(answer.get('run_id') or '') != str(original_run)):
             answer = dict(status='uncertain',reason='多日回补核查未对应原作业')
@@ -2606,6 +2769,7 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             receipt['next_audit']=time.time()+(COOLDOWN if executor_watch.expired(receipt) else REMOTE_RETRY_INTERVAL)
             save(receipt)
             return
+        repair_dispatch.carry_solution(req, original_result, receipt['result'])
         receipt.pop('audit_needed',None)
         if owner_budget(req) and 'audit' in receipt:
             receipt['last_i_audit' if req.get('i_owner') else 'last_h_audit']=receipt.pop('audit')
@@ -2760,11 +2924,6 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
         else:
             receipt['remote_deadline'] = time.time() + remote_timeout(req['phase'])
         save(receipt)
-    if (not delivery_audit and not owner_budget(req) and 'shared_solution_lookup' not in req and not receipt.get('request_id')
-            and not receipt.get('session')):
-        matches=lookup(req, related=True)
-        req.update(shared_solution_lookup=matches['status'],shared_solutions=matches['cases'])
-        save(receipt)
     if not delivery_audit and (receipt.get('submission_started') is False or withdrawn_intake.never_sent(receipt)):
         if ((batch := d_batch.spec(req)) and not d_batch.available(db,batch,req)
                 or req.get('paired_batch') and not paired_batch.available(db,conn,req,gap,sys.modules[__name__])
@@ -2805,6 +2964,11 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
         if (automatic and receipt.get('guard') and not receipt.get('cd_handoff')
                 and not (receipt.get('request_id') or receipt.get('session'))):
             cd_direct.bind(db,req,RUNTIME)
+        if not (receipt.get('request_id') or receipt.get('session')):
+            repair_dispatch.prepare(db, req, gap)
+            if task_budget.expired(req):
+                save(receipt)
+                return
         receipt['submission_started'] = True
         if req['source']!='api' and task_budget.applies(req):
             receipt['launch_pending']=False
@@ -3215,6 +3379,7 @@ def check_notices(queue,cfg,legacy):
 
 def publish_cases():
     with closing(worker_db()) as db:
+        repair_dispatch.flush(db)
         flush_outbox(db,None)
 
 
@@ -3302,8 +3467,10 @@ def main():
     with (service_lock(RUNTIME/'dispatch.lock'),closing(open_state(RUNTIME/'state.sqlite3')) as db,
           ThreadPoolExecutor(max_workers=1) as pool, IndependentChecks() as checks):
         if not args.pilot:
+            logging.info('Basic Memory repair-only lookup enabled for all project agents and local API')
             task_budget.migrate(db,time.time())
-            logging.info('Timeout recovery enabled for all sources, Beijing report days=%s, cooldown=1800s, horizon=86400s',work_days(time.time()))
+            hold_reconcile.init(db)
+            logging.info('Final 90-minute deadline per unresolved gap, no restart, Beijing report days=%s',work_days(time.time()))
             logging.info('Whole-task clock enabled, %d seconds across retries, repairs and audits',task_budget.LIMIT)
             logging.info('回补后自动提交收支单：%s', '已启用' if finance else '未启用')
             logging.info('Remote execution cap %d seconds, credential pause, C/G/I write conflict handling enabled',
@@ -3316,6 +3483,9 @@ def main():
                 logging.info('Paired table dispatch enabled; evidence-based immediate repair')
                 logging.info('Source-verified daily range dispatch enabled, max days=%s',range_batch.MAX_DAYS)
                 logging.info('D range exports enabled: %s', sorted(d_batch.ROUTES))
+                logging.info('D single-day background routes: %s', sorted(
+                    job for job, (_, mode) in h_slots.D_PATHS.items()
+                    if job in h_slots.D_ISOLATED and mode in ('vn_background','us_background')))
                 logging.info('D WIS.VN shared ZiNiao profile recovery enabled; rpa_D dispatcher slots=%d, collector limit=%d',
                              len(h_slots.machine_slots('rpa_D')),h_slots.D_COLLECTION_LIMIT)
         last_notify=0
@@ -3323,6 +3493,7 @@ def main():
         last_temu=0
         last_scan=0
         last_h_recovery=0
+        last_reconcile=0
         pending_finance=None
         last_pulse=0
         parallel = args.indexed and not args.pilot and bool(db.execute('PRAGMA database_list').fetchone()[2])
@@ -3337,6 +3508,9 @@ def main():
                     last_pulse=time.time()
                     task_budget.sweep(db,last_pulse)
                     if parallel:
+                        if last_pulse-last_reconcile>=hold_reconcile.INTERVAL:
+                            checks.submit('hold-reconcile',lambda: hold_reconcile.sweep(sys.modules[__name__]))
+                            last_reconcile=last_pulse
                         try:
                             timeout_queue.overview(db,RUNTIME/'超时回补跟踪.html',last_pulse)
                         except OSError:

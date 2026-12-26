@@ -133,12 +133,10 @@ def prepare_job(db, checks, job):
         return
     with closing(db()) as conn:
         if check['state'] != 'DONE':
-            checks.review_failure(check, scope['availability_reason'])
             update_job(conn, job, 'AGENT_BLOCKED', '暂时无法联系来源电脑或读取采集方式，请重新发起。')
             return
         proposal, reason = checked_proposal(check)
         if reason:
-            checks.review_failure(check, scope['availability_reason'])
             update_job(conn, job, 'AGENT_BLOCKED', reason)
             return
         try:
@@ -235,9 +233,6 @@ def dispatch_job(db, checks, job):
             update_job(conn, job, *proof, receipt_verified=status == 'completed',
                        affected=outcome.get('affected_business_dates'))
             return
-        if status in {'failed', 'not_submitted'} or receipt['state'] == 'ERROR':
-            stored = json.loads(receipt.get('job_codes') or '{}')
-            checks.review_failure(receipt, stored.get('scope', {}).get('availability_reason'))
         if status == 'not_submitted' and rows:
             update_job(conn, job, 'AVAILABLE', '原表已查到数据，无需再跑采集', rows)
         elif (status == 'not_submitted' or (receipt['state'] == 'ERROR'

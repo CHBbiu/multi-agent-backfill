@@ -289,16 +289,17 @@ class DailyRanges(unittest.TestCase):
         self.seed(1,offset=4,job=job,table=table,reason='job_failed',account_id=66)
         self.assertEqual([r[0] for r in self.db.execute('SELECT ledger FROM eligible_gap ORDER BY ledger')],[3,4,5])
 
-    def test_k_permission_skip_needs_original_check_without_receipt(self):
+    def test_k_permission_skip_is_accepted_as_empty(self):
         self.seed(1,job='douyin-buyin-service-fee-finance',table='douyin_jingxuanlianmeng_team_service_fee_order_daily')
         req, = self.dispatch()
-        answer=dict(status='empty',terminal=True,round_finished=True,started=True,run_id='test',rows_count=0)
-        for extra in [dict(reason='平台以权限不足跳过该店采集'),dict(permission_denied=True)]:
-            self.assertEqual(self.finish(req,**answer,**extra),'owner_audit')
-            self.assertEqual(self.dispatch()[0]['ref'],req['ref'])
-            self.assertFalse(self.db.execute('SELECT 1 FROM receipt_event').fetchone())
-        self.finish(req,**answer,reason='平台已确认零条')
-        self.assertEqual(self.states(),[('closed',1)])
+        answers=[dict(status='failed',terminal=True,round_finished=True,started=True,run_id='test',rows_count=0,
+                      reason='平台以权限不足跳过该店采集'),
+                 dict(status='empty',terminal=True,round_finished=True,started=True,run_id='test2',rows_count=0,
+                      permission_denied=True)]
+        for answer in answers:
+            self.assertEqual(self.finish(req,**answer),None)
+            self.assertEqual(self.states(),[('closed',1)])
+            self.assertTrue(self.db.execute('SELECT 1 FROM notification').fetchone())
 
     def test_k_verified_scheduled_recovery(self):
         self.seed(job='douyin-buyin-service-fee-finance',table='douyin_jingxuanlianmeng_team_service_fee_order_daily',
