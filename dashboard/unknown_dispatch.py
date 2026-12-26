@@ -1282,6 +1282,18 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
                 continue
             req['resource_fingerprint'] = tracking_scope.resource_fingerprint(req, machine=slot)
             if not tracking_scope.reserve(db,req):
+                live_same_source = [peer['id'] for peer, packet in tracked
+                                    if peer['source'] == req['source']
+                                    and tracking_scope.live(packet)]
+                if live_same_source:
+                    with db:
+                        record_admission_event(
+                            db, gap['id'], 'queued', outcome='waiting',
+                            reason_code='queued_behind_running',
+                            blocker_ref=live_same_source[0],
+                            evidence={'source': req['source'], 'table': scope,
+                                      'running_refs': live_same_source},
+                            next_probe=now + COOLDOWN)
                 continue
             if automatic and not pilot and task_budget.applies(req):
                 req['clock_episode']='gap-'+str(gap['id'])
