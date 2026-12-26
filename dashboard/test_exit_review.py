@@ -121,6 +121,34 @@ class OriginalExit(unittest.TestCase):
         with patch.dict(self.admission,result=dict(session_id='wrong')):
             self.assertIsNone(self.read())
 
+    def test_explicit_read_only_continuation_accepts_later_turn(self):
+        self.info['turns']=2
+        answer=dict(self.answer)
+        answer.update(continuation_proof=True,observation_only=True,status='wait',
+                      session='old-session',
+                      original_ref=self.ref,original_session='old-session',
+                      request_id='old-id',source='rpa_D',source_type='rpa_D',
+                      scope=self.req['scope'])
+        self.answer=answer
+        proof=self.read()
+        self.assertEqual(proof,self.proof)
+
+    def test_later_turn_without_explicit_continuation_is_rejected(self):
+        self.info['turns']=2
+        self.assertIsNone(self.read())
+
+    def test_saved_source_turn_can_be_older_than_read_only_continuation(self):
+        self.packet['source_turn']=dict(peer='rpa_D',session_id='old-session',turns=3)
+        self.info['turns']=4
+        answer=dict(self.answer)
+        answer.update(continuation_proof=True,observation_only=True,status='wait',
+                      session='old-session',original_ref=self.ref,
+                      original_session='old-session',request_id='old-id',
+                      source='rpa_D',source_type='rpa_D',scope=self.req['scope'])
+        self.answer=answer
+        self.persist()
+        self.assertEqual(self.read(),self.proof)
+
     def test_change_during_read_and_failed_link_never_grant_clearance(self):
         self.client.tool.side_effect=TimeoutError('offline')
         self.assertIsNone(self.read())

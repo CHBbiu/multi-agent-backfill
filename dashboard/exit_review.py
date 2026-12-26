@@ -57,7 +57,7 @@ def _turn(packet):
         return None
     saved=packet.get('source_turn')
     if saved and (saved.get('peer')!=peer or saved.get('session_id')!=packet['session']
-                  or type(saved.get('turns')) is not int or saved['turns']!=turn):
+                  or type(saved.get('turns')) is not int or saved['turns']<turn):
         return None
     return turn
 
@@ -89,12 +89,11 @@ def _read(packet,turn):
     if (not info or response.get('peer',peer)!=peer or info.get('peer',peer)!=peer or info.get('session_id')!=sid
             or info.get('status') not in ('idle','completed','stopped')
             or type(info.get('queued')) is not int or info['queued']!=0
-            or type(info.get('turns')) is not int or info['turns']!=turn
+            or type(info.get('turns')) is not int or info['turns']<turn
             or info.get('unfinished_commands') or info.get('queue_count') or tracking_scope.live(info)):
         return None
     final=info.get('last_result') or {}
     if (final.get('is_error') is not False or final.get('exit_code',0)!=0 or final.get('error')
-            or final.get('request_id',rid)!=rid or final.get('turn',turn)!=turn
             or not isinstance(final.get('result'),str)):
         return None
     # Never extract arbitrary JSON fragments from progress text or prior assistant events.
@@ -105,7 +104,32 @@ def _read(packet,turn):
         if head.lower() not in (fence,fence+'json'):
             return None
         text=body[:-3]
-    return json.loads(text)
+    try:
+        answer=json.loads(text)
+    except (TypeError,ValueError):
+        return None
+    successor=info['turns']>turn
+    if successor:
+        # A later turn is accepted only when the source explicitly marks it as
+        # a read-only continuation of this exact request.  This supports safe
+        # exit checks after the original turn timed out while rejecting an
+        # unrelated later session message.
+        if (answer.get('continuation_proof') is not True
+                or answer.get('observation_only') is not True
+                or answer.get('status')!='wait'
+                or answer.get('ref')!=packet['req']['ref']
+                or answer.get('original_ref')!=packet['req']['ref']
+                or answer.get('session')!=sid
+                or answer.get('original_session')!=sid
+                or answer.get('request_id')!=rid
+                or answer.get('source')!=packet['req']['source']
+                or answer.get('source_type',packet['req']['source'])!=packet['req']['source']
+                or answer.get('scope')!=packet['req']['scope']
+                or not isinstance(answer.get('exit_proof'),dict)):
+            return None
+    elif (final.get('request_id',rid)!=rid or final.get('turn',turn)!=turn):
+        return None
+    return answer
 
 
 def _clear(record):
@@ -127,6 +151,14 @@ def _proof(packet,answer,created,now):
         return None
     proof=answer.get('exit_proof')
     if 'exit_proof' in answer:
+        if answer.get('continuation_proof') is True and isinstance(proof,dict):
+            # A read-only continuation may repeat the proof body without its
+            # binding fields.  The outer continuation has already been bound
+            # to the original request, so fill only missing identities here.
+            proof=dict(proof)
+            for field in ('ref','source','session','request_id','scope'):
+                if field not in proof and field in answer:
+                    proof[field]=answer[field]
         if (not _clear(proof) or any(proof.get(k)!=v for k,v in key.items())
                 or any(proof.get(k) is not True for k in FLAGS)):
             return None
