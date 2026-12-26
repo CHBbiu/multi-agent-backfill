@@ -181,6 +181,20 @@ def _active_ref(db, gap_id):
     return row[0] if row else ''
 
 
+def record_scheduler_faults(db, reason_code, detail='', *, now=None):
+    """Persist a dispatcher outage without turning it into a business result."""
+    now = time.time() if now is None else now
+    rows = db.execute("""SELECT id,source,tbl,due FROM gap
+        WHERE state IN ('waiting','pending_probe') AND due<=?
+        ORDER BY due,id LIMIT 90""", (now,)).fetchall()
+    for gap in rows:
+        record_admission_event(
+            db, gap['id'], 'scheduler_fault', outcome='deferred',
+            reason_code=reason_code, blocker_ref='dispatcher',
+            evidence={'source': gap['source'], 'table': gap['tbl'], 'detail': detail},
+            next_probe=now + COOLDOWN)
+
+
 def record_receipt_events(db, gap, ref, receipt):
     """Translate durable receipt fields into idempotent admission events."""
     if receipt.get('submission_started') is True:
@@ -1238,6 +1252,7 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
             if automatic and not pilot and any(task_budget.due(db,i,time.time())
                     for i in task_budget.members(gap['id'],dict(req=req))):
                 continue
+            req['resource_fingerprint'] = tracking_scope.resource_fingerprint(req, machine=slot)
             if not tracking_scope.reserve(db,req):
                 continue
             if automatic and not pilot and task_budget.applies(req):
@@ -3605,7 +3620,10 @@ def main():
                 if active or ready or audit_due or has_alert or profile_gaps:
                     try:
                         connection=connect(ENV)
-                    except (MySQLError,OSError):
+                    except (MySQLError,OSError) as exc:
+                        with db:
+                            record_scheduler_faults(
+                                db, 'mysql_unavailable', type(exc).__name__, now=time.time())
                         poll_accepted_h(db,active,finance=finance)
                         raise
                     with closing(connection) as conn:
