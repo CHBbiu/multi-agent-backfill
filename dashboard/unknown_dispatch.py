@@ -2173,6 +2173,28 @@ def terminal_execution(result):
             and result.get('terminal') is True and bool(result.get('run_id')))
 
 
+def verified_terminal_range_result(req, receipt, answer):
+    """Check the source-run and complete exit proof for an I range result."""
+    if not (i_result.active(req) and req.get('range_batch') and
+            req.get('source') == I_SOURCE and isinstance(answer, dict)):
+        return False
+    original = receipt.get('result') or {}
+    run = original.get('run_id') or answer.get('run_id')
+    if not (run and str(answer.get('run_id') or '') == str(run)
+            and answer.get('started') is True
+            and answer.get('terminal') is True
+            and answer.get('status') in {'completed', 'failed', 'empty'}
+            and isinstance(answer.get('daily'), dict)
+            and set(answer['daily']) == set(req['range_batch'].get('members', {}))):
+        return False
+    proof = answer.get('exit_proof')
+    return (isinstance(proof, dict) and str(proof.get('ref')) == str(req.get('ref'))
+            and str(proof.get('run_id')) == str(run)
+            and all(proof.get(key) is True for key in (
+                'exited', 'no_queue', 'no_process', 'no_lock', 'no_download',
+                'no_write', 'no_deploy', 'no_rollback')))
+
+
 def adopt_terminal_range_audit(req, receipt, audit, answer):
     """Turn a verified I range audit into the original terminal receipt.
 
@@ -2189,22 +2211,9 @@ def adopt_terminal_range_audit(req, receipt, audit, answer):
             and answer.get('original_ref') == audit.get('ref')
             and audit.get('original_ref') == req.get('ref')):
         return None
-    original = receipt.get('result') or {}
-    run = original.get('run_id')
-    if not (run and str(answer.get('run_id') or '') == str(run)
-            and answer.get('started') is True
-            and answer.get('terminal') is True
-            and answer.get('status') in {'completed', 'failed', 'empty'}
-            and isinstance(answer.get('daily'), dict)
-            and set(answer['daily']) == set(req['range_batch'].get('members', {}))):
+    if not verified_terminal_range_result(req, receipt, answer):
         return None
-    proof = answer.get('exit_proof')
-    if not isinstance(proof, dict) or str(proof.get('ref')) != str(req.get('ref')) \
-            or str(proof.get('run_id')) != str(run) \
-            or any(proof.get(key) is not True for key in (
-                'exited', 'no_queue', 'no_process', 'no_lock', 'no_download',
-                'no_write', 'no_deploy', 'no_rollback')):
-        return None
+    proof = answer['exit_proof']
     adopted = dict(answer, ref=req['ref'], original_ref=req['ref'])
     adopted['audit_ref'] = audit.get('ref')
     adopted['audit_exit_proof'] = proof
@@ -2603,6 +2612,16 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             req['previous'].update(inplace_fix=True,modified_files=files)
             receipt.update(audit_needed=True,next_audit=time.time()+COOLDOWN)
             save(receipt)
+    # A finished I range audit may have been persisted immediately before a
+    # dispatcher restart. Reuse that verified terminal result once and free
+    # the execution seat instead of opening another read-only session.
+    if (receipt.get('audit_needed') and receipt.get('last_i_audit',{}).get('read_finished')
+            and verified_terminal_range_result(req,receipt,receipt.get('result') or {})):
+        receipt.pop('audit_needed',None)
+        receipt.pop('audit',None)
+        save(receipt)
+        finish(receipt['result'])
+        return
     watch=receipt.get('execution_watch')
     if (watch and not task_budget.expired(req) and receipt.get('guard') and conn is not DEFER_H_RELEASE
             and time.time()-watch['since']>=executor_watch.PROBE
