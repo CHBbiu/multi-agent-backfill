@@ -78,6 +78,18 @@ def candidates(db, report_day, now, indexed):
         rule = ROUTES[job]
         chunk = []
         for day,g in items:
+            # Do not let a closed/timed-out/unindexed day poison the next
+            # waiting day in a D chat range.  The normal admission path can
+            # handle the latter as a standalone gap, while eligible adjacent
+            # days still retain the existing 30-day batching behaviour.
+            if (job == D_CHAT and
+                    (g['state'] != 'waiting' or g['due'] > now or
+                     (indexed and not g['indexed_id']))):
+                if chunk:
+                    plan(plans,job,chunk,rule,now,indexed)
+                    chunk = []
+                plan(plans,job,[(day,g)],rule,now,indexed)
+                continue
             if chunk and not rule.get('rolling') and (day != chunk[-1][0]+timedelta(days=1) or len(chunk)>=rule['limit']):
                 plan(plans,job,chunk,rule,now,indexed)
                 chunk = []
@@ -88,6 +100,11 @@ def candidates(db, report_day, now, indexed):
 
 def plan(plans,job,chunk,rule,now,indexed):
     if len(chunk)<2:
+        # A single-day D route is handled by the normal admission path.  Do
+        # not leave a ``None`` placeholder in ``plans`` because the dispatcher
+        # uses that map to decide which D gaps are range leaders.  A lone
+        # placeholder was incorrectly treated as a non-leader and never got a
+        # dispatch at all.
         return
     group = [g for _,g in chunk]
     plans.update((g['id'],None) for g in group)

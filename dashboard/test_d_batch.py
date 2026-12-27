@@ -202,6 +202,11 @@ class RangeTests(unittest.TestCase):
         self.seed(job='voyage:tiktok_us_target_invitation',account=(7495333522684546038,'WIS US Store'))
         self.assertFalse(d_batch.candidates(self.db,'2026-12-13',self.now,True))
 
+    def test_single_chat_gap_is_left_for_normal_dispatch(self):
+        self.seed(days=(2,), job='voyage:tiktok_us_creator_chat',
+                  account=(7495333522684546038,'WIS US Store'))
+        self.assertFalse(d_batch.candidates(self.db,'2026-12-13',self.now,True))
+
     def test_wrong_window_stays_in_original_session(self):
         self.seed()
         req, = self.running().values()
