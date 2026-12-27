@@ -2173,6 +2173,44 @@ def terminal_execution(result):
             and result.get('terminal') is True and bool(result.get('run_id')))
 
 
+def adopt_terminal_range_audit(req, receipt, audit, answer):
+    """Turn a verified I range audit into the original terminal receipt.
+
+    A range may finish with one day READY and another day UNKNOWN.  The
+    source run is still over, so retaining the execution seat until the
+    missing day is retried starves the sibling gap.  Accept only a read-only
+    audit that points to the audit ref, the original run, the exact range and
+    a complete exit proof.  The result is rebound to the original ref before
+    the normal owner saver records each day.
+    """
+    if not (i_result.active(req) and req.get('range_batch')
+            and req.get('source') == I_SOURCE and isinstance(answer, dict)
+            and isinstance(audit, dict)
+            and answer.get('original_ref') == audit.get('ref')
+            and audit.get('original_ref') == req.get('ref')):
+        return None
+    original = receipt.get('result') or {}
+    run = original.get('run_id')
+    if not (run and str(answer.get('run_id') or '') == str(run)
+            and answer.get('started') is True
+            and answer.get('terminal') is True
+            and answer.get('status') in {'completed', 'failed', 'empty'}
+            and isinstance(answer.get('daily'), dict)
+            and set(answer['daily']) == set(req['range_batch'].get('members', {}))):
+        return None
+    proof = answer.get('exit_proof')
+    if not isinstance(proof, dict) or str(proof.get('ref')) != str(req.get('ref')) \
+            or str(proof.get('run_id')) != str(run) \
+            or any(proof.get(key) is not True for key in (
+                'exited', 'no_queue', 'no_process', 'no_lock', 'no_download',
+                'no_write', 'no_deploy', 'no_rollback')):
+        return None
+    adopted = dict(answer, ref=req['ref'], original_ref=req['ref'])
+    adopted['audit_ref'] = audit.get('ref')
+    adopted['audit_exit_proof'] = proof
+    return adopted
+
+
 def overlaps_original_delivery(db, gap):
     return db.execute('''SELECT 1 FROM dispatch_delivery n JOIN gap old ON old.id=n.gap_id
         LEFT JOIN delivery_followup f ON f.gap_id=n.gap_id
@@ -2821,15 +2859,19 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
         if ((req.get('range_batch') or req.get('paired_batch')) and original_run and
                 str(answer.get('run_id') or '') != str(original_run)):
             answer = dict(status='uncertain',reason='多日回补核查未对应原作业')
+        adopted_terminal_range_audit = adopt_terminal_range_audit(req, receipt, audit, answer)
+        if adopted_terminal_range_audit is not None:
+            answer = adopted_terminal_range_audit
         if i_result.active(req):
             answer=i_result.normalize(answer)
-            if (req.get('ref')=='ff75fa6f48174afab11ba46b0b1c4a67' and req.get('source')=='rpa_C'
+            if (not adopted_terminal_range_audit
+                    and req.get('ref')=='ff75fa6f48174afab11ba46b0b1c4a67' and req.get('source')=='rpa_C'
                     and answer.get('status')=='not_started'):
                 # The original session contains a real worker execution (item_18).
                 # Never clear this reservation on a contradictory absence claim.
                 audit['last_answer']=answer
                 answer=dict(status='uncertain',reason='原会话已调用拼多多采集程序，需对照工具执行结果')
-            if i_result.audit_pending(receipt['result'],answer):
+            if not adopted_terminal_range_audit and i_result.audit_pending(receipt['result'],answer):
                 # A stopped collector may still own an unfinished production update.
                 # Keep its identity across read-only sessions, including legacy fallbacks.
                 if (answer.get('original_ref')==audit_req['original_ref']

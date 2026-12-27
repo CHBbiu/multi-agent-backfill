@@ -116,6 +116,32 @@ class DailyRanges(unittest.TestCase):
         self.assertEqual(self.states(), [('blocked', 1), ('blocked', 1)])
         self.assertFalse(self.db.execute('SELECT 1 FROM dispatch').fetchone())
 
+    def test_i_terminal_audit_releases_range_seat_after_exit_proof(self):
+        self.seed(2,source='rpa_I',job='qianniu-expense-daily-summary',
+                  table='qianniu_expense_daily_summary')
+        req, = self.dispatch()
+        receipt = {'result': {'run_id': 'job1'}}
+        audit = {'ref': 'audit-1', 'original_ref': req['ref']}
+        answer = dict(
+            original_ref='audit-1', status='failed', started=True, terminal=True,
+            run_id='job1', daily={day: {'ledger_id': member['ledger'],
+                                        'availability': 'UNKNOWN',
+                                        'round_finished': False}
+                                  for day, member in req['range_batch']['members'].items()},
+            exit_proof={
+                'ref': req['ref'], 'run_id': 'job1',
+                'exited': True, 'no_queue': True, 'no_process': True,
+                'no_lock': True, 'no_download': True, 'no_write': True,
+                'no_deploy': True, 'no_rollback': True,
+            },
+        )
+        adopted = d.adopt_terminal_range_audit(req, receipt, audit, answer)
+        self.assertEqual(adopted['ref'], req['ref'])
+        self.assertEqual(adopted['original_ref'], req['ref'])
+        self.assertEqual(adopted['audit_ref'], 'audit-1')
+        answer['exit_proof']['no_write'] = False
+        self.assertIsNone(d.adopt_terminal_range_audit(req, receipt, audit, answer))
+
     def test_scope_and_cooldown(self):
         self.seed(5)
         self.seed(3,offset=10,account_id=66)
