@@ -2650,6 +2650,22 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             save(receipt)
             finish(receipt['result'])
             return
+    # A previous controller version may already have opened a read-only audit
+    # before the terminal no-start pair validator was deployed.  The validated
+    # pair itself is stronger evidence and has no production run to audit, so
+    # retire that stale audit and finalize the original receipt.
+    if (receipt.get('audit_needed') and req.get('paired_batch') and i_result.active(req)
+            and pair_terminal_no_start):
+        try:
+            paired_batch.outcomes(req, pair_result)
+        except paired_batch.Unconfirmed:
+            pass
+        else:
+            receipt.pop('audit_needed',None)
+            receipt.pop('audit',None)
+            save(receipt)
+            finish(receipt['result'])
+            return
     watch=receipt.get('execution_watch')
     if (watch and not task_budget.expired(req) and receipt.get('guard') and conn is not DEFER_H_RELEASE
             and time.time()-watch['since']>=executor_watch.PROBE
