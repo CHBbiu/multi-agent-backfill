@@ -2622,6 +2622,21 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
         save(receipt)
         finish(receipt['result'])
         return
+    # Older I pair receipts could omit account_id and ledger_ids at the top
+    # level even though backfill_runs contained both.  Revalidate that
+    # terminal result locally before opening a needless audit session.
+    if (receipt.get('audit_needed') and not receipt.get('audit')
+            and req.get('paired_batch') and i_result.active(req)
+            and terminal_execution(receipt.get('result') or {})):
+        try:
+            paired_batch.outcomes(req, receipt['result'])
+        except paired_batch.Unconfirmed:
+            pass
+        else:
+            receipt.pop('audit_needed',None)
+            save(receipt)
+            finish(receipt['result'])
+            return
     watch=receipt.get('execution_watch')
     if (watch and not task_budget.expired(req) and receipt.get('guard') and conn is not DEFER_H_RELEASE
             and time.time()-watch['since']>=executor_watch.PROBE

@@ -117,6 +117,29 @@ class PairedJob(unittest.TestCase):
         self.assertIsNone(self.finish(req,self.done(req)))
         self.assertEqual(self.dispatch(),[])
 
+    def test_started_login_failure_releases_i_pair(self):
+        req,=self.dispatch()
+        items={t:dict(ledger_id=i,availability='UNKNOWN',reason='invalid_credentials',
+                      round_finished=True)
+               for t,i in zip(self.tables,(100,101))}
+        reply=dict(self.base(req),status='failed',started=True,terminal=True,
+                   run_id='20261227T223700-6c17609d',
+                   round_finished=True,access_failure='login',reason='invalid_credentials',
+                   database='d_root_project_mid_db_financialanalysis',
+                   table_results=items)
+        reply.pop('account_id')
+        reply.pop('ledger_ids')
+        reply['backfill_runs']=[dict(run_id='20261227T223700-6c17609d',kind='backfill',phase='execute',
+                                     report_day=str(self.start)[:10],job_code=req['scope']['job_code'],
+                                     account_id=req['scope']['account_id'],
+                                     business_day=req['scope']['business_day'],
+                                     ledger_ids=[100,101],status='failed',
+                                     started=True,terminal=True,evidence='invalid_credentials')]
+        self.assertIsNone(self.finish(req,reply))
+        self.assertFalse(self.db.execute('SELECT 1 FROM dispatch').fetchone())
+        self.assertEqual([r[0] for r in self.db.execute('SELECT state FROM gap ORDER BY id')],
+                         ['blocked','blocked'])
+
     def test_recheck_each_table_before_send(self):
         req,=self.dispatch()
         with patch.object(d.time,'time',return_value=self.now),patch.object(d,'latest',side_effect=lambda _,g:self.rows[g['ledger']]):

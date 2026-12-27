@@ -142,7 +142,38 @@ class Unconfirmed(Exception):
     pass
 
 
+def _fill_i_run_scope(req, reply):
+    """Recover omitted pair scope fields from a validated I run ledger."""
+    if req.get('source') != 'rpa_I' or not isinstance(reply, dict):
+        return reply
+    if reply.get('ledger_ids') is not None and reply.get('account_id') is not None:
+        return reply
+    records = reply.get('backfill_runs')
+    scope = req['scope']
+    if not isinstance(records, list) or not records:
+        return reply
+    ledgers = set()
+    accounts = set()
+    for item in records:
+        if (not isinstance(item, dict) or item.get('job_code') != scope['job_code']
+                or str(item.get('business_day')) != str(scope['business_day'])
+                or str(item.get('account_id')) != str(scope['account_id'])
+                or not isinstance(item.get('ledger_ids'), list)
+                or item.get('status') not in ('completed', 'failed')
+                or item.get('started') is not True or item.get('terminal') is not True):
+            return reply
+        accounts.add(str(item['account_id']))
+        ledgers.update(item['ledger_ids'])
+    if len(accounts) != 1 or any(type(ledger) is not int for ledger in ledgers):
+        return reply
+    filled = dict(reply)
+    filled.setdefault('account_id', next(iter(accounts)))
+    filled.setdefault('ledger_ids', sorted(ledgers))
+    return filled
+
+
 def outcomes(req,reply):
+    reply = _fill_i_run_scope(req, reply)
     members=req['paired_batch']['members']
     ids=[m['ledger'] for m in members.values()]
     scope=req['scope']
