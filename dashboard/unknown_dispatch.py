@@ -2625,11 +2625,24 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
     # Older I pair receipts could omit account_id and ledger_ids at the top
     # level even though backfill_runs contained both.  Revalidate that
     # terminal result locally before opening a needless audit session.
+    pair_result = receipt.get('result') or {}
+    pair_terminal_no_start = (
+        req.get('paired_batch') and i_result.active(req)
+        and pair_result.get('started') is False
+        and pair_result.get('observation_only') is True
+        and pair_result.get('production_unchanged') is True
+        and pair_result.get('round_finished') is True
+        and pair_result.get('terminal') is True
+        and not pair_result.get('run_id')
+        and isinstance(pair_result.get('table_results'), dict)
+        and set(pair_result['table_results']) == set(req['paired_batch']['members'])
+        and all(isinstance(item, dict) and item.get('availability') == 'UNKNOWN'
+                for item in pair_result['table_results'].values()))
     if (receipt.get('audit_needed') and not receipt.get('audit')
             and req.get('paired_batch') and i_result.active(req)
-            and terminal_execution(receipt.get('result') or {})):
+            and (terminal_execution(pair_result) or pair_terminal_no_start)):
         try:
-            paired_batch.outcomes(req, receipt['result'])
+            paired_batch.outcomes(req, pair_result)
         except paired_batch.Unconfirmed:
             pass
         else:
