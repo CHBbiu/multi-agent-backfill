@@ -48,6 +48,30 @@ def active(req):
 
 def normalize(reply):
     """Business UNKNOWN is a valid decision. Transport uncertainty is not."""
+    # Some I project responses put the only real execution id in
+    # ``backfill_runs`` while omitting the top-level ``run_id``.  The
+    # controller needs one unambiguous id for admission, counting and the
+    # final receipt.  Promote it only when the response is terminal and there
+    # is exactly one terminal nested run.  Multiple runs remain nested so we
+    # never guess which job belongs to the gap.
+    if (isinstance(reply, dict) and not reply.get('run_id')
+            and (reply.get('terminal') is True or reply.get('round_finished') is True)):
+        nested_ids = []
+        for key in ('backfill_runs', 'runs'):
+            records = reply.get(key)
+            if not isinstance(records, list):
+                continue
+            for item in records:
+                if not isinstance(item, dict):
+                    continue
+                run_id = item.get('run_id')
+                if (isinstance(run_id, str) and run_id.strip()
+                        and item.get('started') is True and item.get('terminal') is True
+                        and item.get('status') in ('completed', 'failed')):
+                    nested_ids.append(run_id.strip())
+        unique_ids = list(dict.fromkeys(nested_ids))
+        if len(unique_ids) == 1:
+            reply = dict(reply, run_id=unique_ids[0])
     if reply.get('terminal') is not True and reply.get('round_finished') is not True:
         return reply
     state=str(reply.get('status') or '').strip()

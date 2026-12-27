@@ -559,6 +559,30 @@ class IOwner(unittest.TestCase):
             reply=d.i_result.normalize(dict(status=raw,availability='UNKNOWN',round_finished=True))
             self.assertFalse(d.i_result.terminal(reply))
 
+    def test_normalize_promotes_one_terminal_nested_backfill_run(self):
+        reply = d.i_result.normalize({
+            'status': 'empty', 'availability': 'EMPTY', 'started': True,
+            'terminal': True, 'round_finished': True,
+            'backfill_runs': [{
+                'run_id': '20261228T005007_e4e3ac8f',
+                'status': 'completed', 'started': True, 'terminal': True,
+            }],
+        })
+        self.assertEqual(reply['run_id'], '20261228T005007_e4e3ac8f')
+        self.assertTrue(d.i_result.terminal(reply))
+
+    def test_normalize_does_not_guess_between_multiple_nested_runs(self):
+        reply = d.i_result.normalize({
+            'status': 'empty', 'availability': 'EMPTY', 'started': True,
+            'terminal': True, 'round_finished': True,
+            'backfill_runs': [
+                {'run_id': 'run-a', 'status': 'completed', 'started': True, 'terminal': True},
+                {'run_id': 'run-b', 'status': 'completed', 'started': True, 'terminal': True},
+            ],
+        })
+        self.assertNotIn('run_id', reply)
+        self.assertTrue(d.i_result.terminal(reply))
+
     def test_i_terminal_observation_wait_is_final_unknown(self):
         reply=d.i_result.normalize(dict(status='wait',terminal=True,round_finished=True,
                                         started=False,observation_only=True,
