@@ -571,6 +571,17 @@ class IOwner(unittest.TestCase):
         self.assertEqual(reply['run_id'], '20261228T005007_e4e3ac8f')
         self.assertTrue(d.i_result.terminal(reply))
 
+    def test_normalize_promotes_one_terminal_source_detail_run(self):
+        reply = d.i_result.normalize({
+            'status': 'completed', 'started': True,
+            'terminal': True, 'round_finished': True,
+            'source_runs_detail': [{
+                'run_id': '20261227T231917-a0b59eac',
+                'status': 'completed', 'started': True, 'terminal': True,
+            }],
+        })
+        self.assertEqual(reply['run_id'], '20261227T231917-a0b59eac')
+
     def test_normalize_does_not_guess_between_multiple_nested_runs(self):
         reply = d.i_result.normalize({
             'status': 'empty', 'availability': 'EMPTY', 'started': True,

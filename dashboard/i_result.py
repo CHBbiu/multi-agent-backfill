@@ -57,7 +57,7 @@ def normalize(reply):
     if (isinstance(reply, dict) and not reply.get('run_id')
             and (reply.get('terminal') is True or reply.get('round_finished') is True)):
         nested_ids = []
-        for key in ('backfill_runs', 'runs'):
+        for key in ('backfill_runs', 'runs', 'source_runs_detail'):
             records = reply.get(key)
             if not isinstance(records, list):
                 continue
