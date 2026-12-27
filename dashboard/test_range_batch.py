@@ -128,6 +128,8 @@ class DailyRanges(unittest.TestCase):
                                         'availability': 'UNKNOWN',
                                         'round_finished': False}
                                   for day, member in req['range_batch']['members'].items()},
+            window_start='2026-12-27T21:53:51+08:00',
+            window_end='2026-12-27T21:54:29+08:00',
             exit_proof={
                 'ref': req['ref'], 'run_id': 'job1',
                 'exited': True, 'no_queue': True, 'no_process': True,
@@ -139,6 +141,8 @@ class DailyRanges(unittest.TestCase):
         self.assertEqual(adopted['ref'], req['ref'])
         self.assertEqual(adopted['original_ref'], req['ref'])
         self.assertEqual(adopted['audit_ref'], 'audit-1')
+        self.assertEqual(set(range_batch.daily_results(req, adopted)),
+                         set(req['range_batch']['members']))
         answer['exit_proof']['no_write'] = False
         self.assertIsNone(d.adopt_terminal_range_audit(req, receipt, audit, answer))
 

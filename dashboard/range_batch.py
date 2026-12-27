@@ -451,9 +451,24 @@ def daily_results(req, result):
             raise Unconfirmed
     window_start = result.get('window_start', batch['start'])
     window_end = result.get('window_end', batch['end'])
+    # Receivers use these fields for the actual execution interval.  Older
+    # receivers used the business-date bounds, so accept both formats while
+    # still requiring a parseable, ordered execution interval.
+    window_ok = window_start == batch['start'] and window_end == batch['end']
+    if not window_ok:
+        try:
+            start_text, end_text = str(window_start), str(window_end)
+            # A date-only value is a business bound.  Only the timestamp form
+            # may differ from the requested business-date range.
+            if 'T' in start_text and 'T' in end_text:
+                started_at = datetime.fromisoformat(start_text)
+                ended_at = datetime.fromisoformat(end_text)
+                window_ok = started_at <= ended_at
+        except (TypeError, ValueError, OverflowError):
+            window_ok = False
     if (not h_result.terminal(result) or result.get('terminal') is not True
             or (aggregate(req) and result.get('shop_scope_verified') is not True)
-            or window_start != batch['start'] or window_end != batch['end']
+            or not window_ok
             or not isinstance(daily,dict) or daily.keys() != batch['members'].keys()):
         raise Unconfirmed
     outcomes = {}
