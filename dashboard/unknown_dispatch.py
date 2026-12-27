@@ -2614,7 +2614,9 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
             and settled_result.get('started') is True
             and settled_result.get('run_id')
             and settled_result.get('terminal') is True
+            and not receipt.get('terminal_reconcile_attempted')
             and not i_result.pending_deployment(settled_result)):
+        receipt['terminal_reconcile_attempted']=time.time()
         receipt.pop('audit_needed',None)
         receipt.pop('audit',None)
         save(receipt)
