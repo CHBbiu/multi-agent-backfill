@@ -51,6 +51,21 @@ def normalize(reply):
     if reply.get('terminal') is not True and reply.get('round_finished') is not True:
         return reply
     state=str(reply.get('status') or '').strip()
+    # Some older I-project receivers returned a final, observation-only
+    # no-start result as ``wait``.  The source contract says a finished round
+    # must be a business verdict.  This narrow conversion is safe because it
+    # requires terminal evidence, no run id, unchanged production, and no
+    # access or deployment blocker.  It lets the controller release the old
+    # reservation instead of treating a completed read as an in-flight job.
+    if (state in ('wait', 'blocked') and reply.get('terminal') is True
+            and reply.get('round_finished') is True
+            and reply.get('started') is False and not reply.get('run_id')
+            and reply.get('observation_only') is True
+            and reply.get('production_unchanged') is True
+            and not reply.get('availability') and not reply.get('ledger_state')
+            and not reply.get('access_failure')
+            and not reply.get('deployment_pending')):
+        return dict(reply, status='failed', availability='UNKNOWN')
     if state.lower() not in ('completed','failed','empty','ready','unknown'):
         return reply
     value=str(reply.get('availability') or reply.get('ledger_state') or state).strip().upper()

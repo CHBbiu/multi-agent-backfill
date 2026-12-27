@@ -971,6 +971,21 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
         # requests still have their independent read-only tracking path.
         scope += f" AND NOT ({task_budget.admission_blocked('g.id')})"
         params[-1:-1] = (now,now)
+    # A blocked candidate owns a durable next_probe.  Respect it here so the
+    # same old hold cannot occupy every bounded candidate page and starve a
+    # newer source that is otherwise ready to dispatch.
+    probe_clause = ''
+    if automatic and not pilot:
+        # A slot blocker can disappear before its cooldown.  Re-open that
+        # candidate immediately when the live slot check is now clear.  Other
+        # blockers keep the durable probe time and therefore cannot starve the
+        # bounded page with repeated retries.
+        probe_clause = f""" AND (
+            g.next_probe IS NULL OR g.next_probe<=?
+            OR (g.blocker_code='i_slot_unavailable' AND i_slot_available(g.payload,{READY_DELIVERY}))
+            OR (g.blocker_code='h_slot_unavailable' AND h_slot_available(g.source,g.payload,{READY_DELIVERY}))
+        )"""
+        params[-1:-1] = (now,)
     rows=db.execute(f"""SELECT g.*, {READY_DELIVERY} AS delivery_ready FROM eligible_gap g WHERE due<=?
         AND NOT EXISTS(SELECT 1 FROM dispatch d WHERE d.gap_id=g.id OR
             (d.scope=lower(substr(g.tbl,instr(g.tbl,'.')+1)) AND d.machine!='tracking:'||d.id))
@@ -984,7 +999,7 @@ def enqueue_due(db,conn,pilot=None,indexed=False,*,automatic=False,audits_only=F
         OR ({AUDITABLE_GAP} AND {READY_DELIVERY}))
         AND (g.state!='waiting' OR {READY_DELIVERY} OR NOT EXISTS(
             SELECT 1 FROM executor_health e WHERE e.source=g.source AND (e.until_at IS NULL OR e.until_at>{now})))
-        {scope} AND tracking_allowed(g.payload) ORDER BY CASE
+        {scope}{probe_clause} AND tracking_allowed(g.payload) ORDER BY CASE
                               WHEN g.source='rpa_I' AND i_slot_available(g.payload, {READY_DELIVERY}) THEN 0
                               WHEN g.source IN {h_slots.SOURCES} AND h_slot_available(g.source,g.payload, {READY_DELIVERY}) THEN 0
                               WHEN g.source NOT IN ('rpa_I',{','.join(repr(s) for s in h_slots.SOURCES)})
@@ -2575,6 +2590,36 @@ def _advance_flight(db,conn,flight,*,automatic,finance):
         save(receipt)
         finish(ended)
         return
+    # Older I receivers sometimes leave a terminal observation-only no-start
+    # result under ``audit_needed``.  It has no production run to audit.  Apply
+    # the narrow source normalization and finish it now so its tracking row
+    # cannot occupy an execution slot forever.
+    original_result = receipt.get('result')
+    settled_result = i_result.normalize(original_result or {}) if i_result.active(req) else original_result
+    if (settled_result is not original_result and i_result.terminal(settled_result)
+            and settled_result.get('started') is False and not settled_result.get('run_id')
+            and settled_result.get('production_unchanged') is True):
+        receipt.update(result=settled_result,result_at=time.time())
+        receipt.pop('audit_needed',None)
+        save(receipt)
+        finish(settled_result)
+        return
+    # A previous dispatcher version could mark a valid terminal I result for
+    # audit before the range validator accepted its per-day run ledger.  Try
+    # the same terminal receipt once with the current validator before opening
+    # another read-only review.  If the receipt is still incomplete,
+    # ``complete`` returns owner_audit and the original hold remains intact.
+    if (receipt.get('audit_needed') and i_result.active(req)
+            and i_result.terminal(settled_result or {})
+            and settled_result.get('started') is True
+            and settled_result.get('run_id')
+            and settled_result.get('terminal') is True
+            and not i_result.pending_deployment(settled_result)):
+        receipt.pop('audit_needed',None)
+        receipt.pop('audit',None)
+        save(receipt)
+        finish(settled_result)
+        return
     # Older controllers persisted the second terminal reviewer as unresolved.
     if (receipt.get('audit_needed') and retire_failed_reviewer(
             receipt,(receipt.get('audit') or {}).get('last_answer'),restoring=True)):
@@ -3664,11 +3709,20 @@ def main():
                 elif automatic:
                     clause += ' AND '+WORK_INTAKE
                     params += work_days(now)
-                due=db.execute(f"SELECT 1 FROM eligible_gap g WHERE state='waiting' AND due<=? AND NOT {UNRESOLVED_DELIVERY}"
-                               + clause+' LIMIT 1', params).fetchone()
+                due_params=list(params)
+                due_clause=''
+                if not args.pilot:
+                    due_clause=' AND (g.next_probe IS NULL OR g.next_probe<=?)'
+                    due_params.insert(1,now)
+                due=db.execute(f"SELECT 1 FROM eligible_gap g WHERE state='waiting' AND due<=?{due_clause} AND NOT {UNRESOLVED_DELIVERY}"
+                               + clause+' LIMIT 1', due_params).fetchone()
                 audit_scope = ' AND g.ledger=?' if args.pilot else f' AND {WORK_INTAKE}'
-                audit_params = (now,args.pilot) if args.pilot else (now,*work_days(now))
-                audit_due = db.execute(f"SELECT 1 FROM eligible_gap g WHERE due<=? AND {AUDITABLE_GAP} AND {READY_DELIVERY}"
+                audit_params = list((now,args.pilot) if args.pilot else (now,*work_days(now)))
+                audit_clause=''
+                if not args.pilot:
+                    audit_clause=' AND (g.next_probe IS NULL OR g.next_probe<=?)'
+                    audit_params.insert(1,now)
+                audit_due = db.execute(f"SELECT 1 FROM eligible_gap g WHERE due<=?{audit_clause} AND {AUDITABLE_GAP} AND {READY_DELIVERY}"
                                        + audit_scope + ' LIMIT 1', audit_params).fetchone()
                 fresh = indexed_alive(now, live) if args.indexed else now-live < 45
                 ready=due and (present if args.pilot else fresh)

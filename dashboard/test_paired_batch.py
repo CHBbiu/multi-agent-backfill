@@ -91,6 +91,18 @@ class PairedJob(unittest.TestCase):
         self.assertNotIn('paired_batch',single)
         self.assertEqual(sum(r[0] for r in self.db.execute('select attempts from gap')),0)
 
+    def test_terminal_unknown_no_start_releases_pair(self):
+        req,=self.dispatch()
+        items={t:dict(ledger_id=i,availability='UNKNOWN',reason='整轮到期，未执行')
+               for t,i in zip(self.tables,(100,101))}
+        reply=dict(self.base(req),status='failed',terminal=True,round_finished=True,
+                   started=False,observation_only=True,production_unchanged=True,
+                   database='d_root_project_mid_db_financialanalysis',
+                   reason_code='deadline_expired',reason='整轮到期，未执行',table_results=items)
+        self.assertIsNone(self.finish(req,reply))
+        self.assertEqual(self.dispatch(),[])
+        self.assertEqual([r[0] for r in self.db.execute('select state from gap')],['blocked','blocked'])
+
     def test_late_original_and_group_clock(self):
         req,=self.dispatch()
         packet=dict(req=req,session='s',execution_watch=dict(session='s',ref=req['ref'],since=self.now))

@@ -410,7 +410,7 @@ def daily_results(req, result):
             or result.get('source_type',req['source']) != req['source']
             or any(str(result.get(k,scope[k])) != str(scope[k]) for k in
                    ('ledger_id','job_code','account_id','business_day','table'))
-            or result.get('backfill_runs') or result.get('runs') or i_result.pending_deployment(result)):
+            or result.get('runs') or i_result.pending_deployment(result)):
         raise Unconfirmed
     if result.get('status') in ('wait','blocked') and result.get('started') is False and not result.get('run_id'):
         if (result.get('production_unchanged') is False
@@ -430,9 +430,30 @@ def daily_results(req, result):
     elif (result.get('started') is not True or not isinstance(run,(str,int)) or isinstance(run,bool)
           or not str(run or '').strip() or result.get('confirmed_not_started')):
         raise Unconfirmed
+    if result.get('backfill_runs'):
+        # The I owner may include its per-day terminal run ledger in an
+        # otherwise valid range receipt.  Validate that evidence against the
+        # requested range before ignoring it for the per-day state transition.
+        # Older receivers omit window_start/window_end, so the exact daily key
+        # set is the authoritative range boundary in that case.
+        records = result.get('backfill_runs')
+        if (not isinstance(records, list) or not records
+                or any(not isinstance(item, dict)
+                       or str(item.get('run_id')) != str(run)
+                       or item.get('started') is not True
+                       or item.get('terminal') is not True
+                       or item.get('status') not in ('completed', 'failed')
+                       or item.get('job_code', scope['job_code']) != scope['job_code']
+                       or str(item.get('account_id', scope['account_id'])) != str(scope['account_id'])
+                       or not isinstance(item.get('ledger_ids'), list)
+                       or not any(member['ledger'] in item['ledger_ids'] for member in batch['members'].values())
+                       for item in records)):
+            raise Unconfirmed
+    window_start = result.get('window_start', batch['start'])
+    window_end = result.get('window_end', batch['end'])
     if (not h_result.terminal(result) or result.get('terminal') is not True
             or (aggregate(req) and result.get('shop_scope_verified') is not True)
-            or result.get('window_start') != batch['start'] or result.get('window_end') != batch['end']
+            or window_start != batch['start'] or window_end != batch['end']
             or not isinstance(daily,dict) or daily.keys() != batch['members'].keys()):
         raise Unconfirmed
     outcomes = {}
@@ -454,7 +475,7 @@ def daily_results(req, result):
         item = dict(result,status=statuses[state],run_id=None if scheduled else str(run),business_day=day,
                     ledger_id=member['ledger'],availability=state,platform_empty=state=='EMPTY',
                     round_finished=state!='UNKNOWN' or entry['round_finished'])
-        for k in ('daily','ledger_ids','rows_count','summary','affected_business_dates'):
+        for k in ('daily','backfill_runs','ledger_ids','rows_count','summary','affected_business_dates'):
             item.pop(k,None)
         for k in ('reason','rows_count','affected_business_dates','ledger_ids','evidence'):
             if k in entry:

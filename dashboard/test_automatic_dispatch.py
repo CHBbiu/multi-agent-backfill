@@ -72,6 +72,18 @@ class AutomaticDispatch(unittest.TestCase):
         self.cycle()
         self.assertEqual([r['phase'] for r in self.db.execute('SELECT phase FROM dispatch')], ['check'])
 
+    def test_future_next_probe_does_not_starve_a_newer_gap(self):
+        newer = dict(self.row, id=52, table_name='new_detail', job_code='new_orders')
+        self.observe(newer)
+        with self.db:
+            first = self.db.execute('SELECT id FROM gap WHERE ledger=51').fetchone()['id']
+            self.db.execute('UPDATE gap SET next_probe=? WHERE id=?', (self.now + 300, first))
+        with (patch.object(dispatch.time, 'time', return_value=self.now),
+              patch.object(dispatch, 'latest', side_effect=lambda _, gap: self.ledger[gap['ledger']])):
+            dispatch.enqueue_due(self.db, None, indexed=True)
+        self.assertEqual(self.db.execute('SELECT gap_id FROM dispatch').fetchone()[0],
+                         self.db.execute('SELECT id FROM gap WHERE ledger=52').fetchone()[0])
+
     def test_first_safe_window_gets_priority_over_a_newer_ordinary_check(self):
         self.observe(dict(self.row,id=52,table_name='scheduled',job_code='scheduled'))
         result=dict(status='wait',started=False,reason_code='scheduled_resource_conflict',

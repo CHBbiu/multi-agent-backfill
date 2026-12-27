@@ -86,6 +86,36 @@ class DailyRanges(unittest.TestCase):
         self.assertNotIn('range_batch',retry)
         self.assertEqual(retry['scope']['ledger_id'],3)
 
+    def test_i_terminal_range_receipt_accepts_run_ledger(self):
+        self.seed(2,source='rpa_I',job='qianniu-expense-daily-summary',
+                  table='qianniu_expense_daily_summary')
+        req, = self.dispatch()
+        batch = req['range_batch']
+        daily = {}
+        runs = []
+        for day, member in batch['members'].items():
+            daily[day] = dict(ledger_id=member['ledger'], availability='UNKNOWN',
+                              status='failed', round_finished=True,
+                              business_day=day, started=True, terminal=True,
+                              job_code=req['scope']['job_code'],
+                              account_id=req['scope']['account_id'],
+                              table=req['scope']['table'], reason='login failed')
+            runs.append(dict(run_id='job1', kind='backfill', phase='execute',
+                             status='failed', started=True, terminal=True,
+                             job_code=req['scope']['job_code'],
+                             account_id=req['scope']['account_id'],
+                             business_day=day, ledger_ids=[member['ledger']],
+                             report_day=str(self.start)[:10], evidence='login failed'))
+        answer = dict(source_type='rpa_I',
+                      job_code=req['scope']['job_code'], table=req['scope']['table'],
+                      account_id=req['scope']['account_id'], status='failed',
+                      availability='UNKNOWN', run_id='job1', started=True,
+                      terminal=True, round_finished=True, daily=daily,
+                      backfill_runs=runs, reason='login failed')
+        self.finish(req, **answer)
+        self.assertEqual(self.states(), [('blocked', 1), ('blocked', 1)])
+        self.assertFalse(self.db.execute('SELECT 1 FROM dispatch').fetchone())
+
     def test_scope_and_cooldown(self):
         self.seed(5)
         self.seed(3,offset=10,account_id=66)

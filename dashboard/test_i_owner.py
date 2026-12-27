@@ -559,6 +559,33 @@ class IOwner(unittest.TestCase):
             reply=d.i_result.normalize(dict(status=raw,availability='UNKNOWN',round_finished=True))
             self.assertFalse(d.i_result.terminal(reply))
 
+    def test_i_terminal_observation_wait_is_final_unknown(self):
+        reply=d.i_result.normalize(dict(status='wait',terminal=True,round_finished=True,
+                                        started=False,observation_only=True,
+                                        production_unchanged=True,
+                                        reason_code='deadline_expired'))
+        self.assertEqual(reply['status'],'failed')
+        self.assertEqual(reply['availability'],'UNKNOWN')
+        self.assertTrue(d.i_result.terminal(reply))
+
+    def test_expired_terminal_observation_releases_tracking_slot(self):
+        req=self.next_order()
+        flight=self.flight()
+        receipt=json.loads(flight['receipt'])
+        receipt['req']['task_deadline']=self.now-1
+        receipt['req']['episode_until']=self.now-1
+        receipt.update(task_expired=self.now-1,audit_needed=True,observed_end=self.now-2,
+                       result=dict(ref=req['ref'],status='wait',terminal=True,
+                                   round_finished=True,started=False,
+                                   observation_only=True,production_unchanged=True,
+                                   reason_code='deadline_expired'))
+        with self.db:
+            self.db.execute('UPDATE dispatch SET receipt=? WHERE id=?',
+                            (json.dumps(receipt,ensure_ascii=False),flight['id']))
+        d.run_flight(self.db,None,self.flight(),automatic=True)
+        self.assertIsNone(self.flight())
+        self.assertEqual(self.gap()['state'],'blocked')
+
     def test_i_partial_collection_reports_actual_unmatched_count(self):
         req=self.repair()
         self.end(req,status='failed',ledger_state='UNKNOWN',terminal=True,round_finished=True,

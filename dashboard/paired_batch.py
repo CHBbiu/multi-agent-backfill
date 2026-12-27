@@ -176,14 +176,28 @@ def outcomes(req,reply):
                 raise Unconfirmed
             return None
         return {t:dict(common,table=t,ledger_id=m['ledger']) for t,m in members.items()}
+    terminal_no_start = (reply.get('started') is False and reply.get('observation_only') is True
+                         and reply.get('production_unchanged') is True
+                         and reply.get('round_finished') is True
+                         and reply.get('terminal') is True and not reply.get('run_id')
+                         and all(isinstance(item,dict) and item.get('availability') == 'UNKNOWN'
+                                 for item in (items or {}).values()))
     if (not isinstance(items,dict) or set(items)!=set(members) or not i_result.terminal(reply)
             or not (reply.get('started') is True and isinstance(reply.get('run_id'),str) and reply['run_id'].strip()
+                    or terminal_no_start
                     or reply.get('started') is False and reply.get('observation_only') is True
                     and reply.get('scheduled_run_id') and not reply.get('run_id'))):
         raise Unconfirmed
     results={}
     for t,m in members.items():
         item=items[t]
+        if terminal_no_start and isinstance(item,dict):
+            # Older I pair receipts supplied only ledger_id, availability and
+            # reason for each UNKNOWN table.  The top-level terminal proof is
+            # sufficient for this no-start verdict, so fill the contract's
+            # unambiguous per-table defaults before validating it.
+            item=dict(item,table=t,status='failed',round_finished=True,
+                      terminal=True)
         if not isinstance(item,dict) or item.get('ledger_id')!=m['ledger']:
             raise Unconfirmed
         if expected and (not paired_routes.same_database(item,expected)
