@@ -196,7 +196,14 @@ def outcomes(req,reply):
     common={k:v for k,v in reply.items() if k not in ('table_results','table','ledger_id','availability',
             'platform_empty','ledger_state','rows_count','plan','affected_business_dates','date_column','database')}
     items=reply.get('table_results')
-    if reply.get('status') in ('wait','blocked') and reply.get('started') is False and not reply.get('run_id'):
+    terminal_no_start = (reply.get('started') is False and reply.get('observation_only') is True
+                         and reply.get('production_unchanged') is True
+                         and reply.get('round_finished') is True
+                         and reply.get('terminal') is True and not reply.get('run_id')
+                         and all(isinstance(item,dict) and item.get('availability') == 'UNKNOWN'
+                                 for item in (items or {}).values()))
+    if (reply.get('status') in ('wait','blocked') and reply.get('started') is False
+            and not reply.get('run_id') and not terminal_no_start):
         if items or reply.get('round_finished') or reply.get('queued') or reply.get('submitted'):
             raise Unconfirmed
         if reply.get('reason_code')=='pair_unsupported':
@@ -207,15 +214,23 @@ def outcomes(req,reply):
                 raise Unconfirmed
             return None
         return {t:dict(common,table=t,ledger_id=m['ledger']) for t,m in members.items()}
-    terminal_no_start = (reply.get('started') is False and reply.get('observation_only') is True
-                         and reply.get('production_unchanged') is True
-                         and reply.get('round_finished') is True
-                         and reply.get('terminal') is True and not reply.get('run_id')
-                         and all(isinstance(item,dict) and item.get('availability') == 'UNKNOWN'
-                                 for item in (items or {}).values()))
-    if (not isinstance(items,dict) or set(items)!=set(members) or not i_result.terminal(reply)
+    # A terminal observation-only pair can be blocked by a real login or
+    # platform access requirement.  It has no production run to audit, so the
+    # pair can be finalized as UNKNOWN and its execution seat released.  The
+    # older validator required status=failed here, which left terminal
+    # status=blocked receipts in audit_needed forever.
+    terminal_pair = terminal_no_start or (
+        reply.get('started') is False and reply.get('observation_only') is True
+        and reply.get('production_unchanged') is True
+        and reply.get('round_finished') is True
+        and reply.get('terminal') is True and not reply.get('run_id')
+        and isinstance(items, dict) and set(items) == set(members)
+        and all(isinstance(item, dict) and item.get('availability') == 'UNKNOWN'
+                for item in items.values()))
+    if (not isinstance(items,dict) or set(items)!=set(members)
+            or not (i_result.terminal(reply) or terminal_pair)
             or not (reply.get('started') is True and isinstance(reply.get('run_id'),str) and reply['run_id'].strip()
-                    or terminal_no_start
+                    or terminal_pair
                     or reply.get('started') is False and reply.get('observation_only') is True
                     and reply.get('scheduled_run_id') and not reply.get('run_id'))):
         raise Unconfirmed

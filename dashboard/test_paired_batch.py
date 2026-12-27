@@ -103,6 +103,20 @@ class PairedJob(unittest.TestCase):
         self.assertEqual(self.dispatch(),[])
         self.assertEqual([r[0] for r in self.db.execute('select state from gap')],['blocked','blocked'])
 
+    def test_terminal_login_block_no_start_releases_pair(self):
+        req,=self.dispatch()
+        items={t:dict(ledger_id=i,availability='UNKNOWN',reason='status=local_auth_required',
+                      round_finished=True)
+               for t,i in zip(self.tables,(100,101))}
+        reply=dict(self.base(req),status='blocked',terminal=True,round_finished=True,
+                   started=False,observation_only=True,production_unchanged=True,
+                   access_failure='login',reason_code='manual_login_required',
+                   reason='需要人工登录',database='d_root_project_mid_db_financialanalysis',
+                   table_results=items)
+        self.assertIsNone(self.finish(req,reply))
+        self.assertEqual(self.dispatch(),[])
+        self.assertEqual([r[0] for r in self.db.execute('select state from gap')],['blocked','blocked'])
+
     def test_late_original_and_group_clock(self):
         req,=self.dispatch()
         packet=dict(req=req,session='s',execution_watch=dict(session='s',ref=req['ref'],since=self.now))
