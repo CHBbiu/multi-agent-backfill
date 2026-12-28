@@ -31,6 +31,20 @@ class TaskConnection(unittest.TestCase):
             storage.connect('local')
         connect.assert_called_once()
 
+    @patch.object(storage.time, 'sleep')
+    @patch.object(storage.pymysql, 'connect')
+    def test_transient_default_network_failure_retries_connection_only(self, connect, sleep):
+        conn = Mock()
+        connect.side_effect = [
+            storage.pymysql.OperationalError(2003, 'timeout'),
+            storage.pymysql.OperationalError(2013, 'lost'),
+            conn,
+        ]
+        self.env.pop('TASK_MYSQL_BIND_ADDRESS')
+        self.assertIs(storage.connect('local'), conn)
+        self.assertEqual(connect.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
     @patch.object(storage.pymysql, 'connect')
     def test_override_and_unconfigured_use_system_default(self, connect):
         with patch.dict(os.environ, {'DAS_TASK_DB_URL': 'mysql://override.example'}):

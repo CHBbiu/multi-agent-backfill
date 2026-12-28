@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -52,14 +53,25 @@ def connect(path=None, key='TASK_DB_URL', *, readonly=False):
     config.update(database=TASK_DB, charset='utf8mb4', cursorclass=pymysql.cursors.DictCursor,
                   connect_timeout=5, read_timeout=10, write_timeout=10, autocommit=not readonly)
     bind = values.get('TASK_MYSQL_BIND_ADDRESS') if key == 'TASK_DB_URL' and not os.environ.get('DAS_TASK_DB_URL') else None
+    def establish(kwargs):
+        # Retry connection establishment only. No SQL has run at this point, so
+        # a transient network failure cannot replay business work.
+        for attempt in range(3):
+            try:
+                return pymysql.connect(**kwargs)
+            except pymysql.OperationalError as exc:
+                if exc.args[0] not in (2003, 2013) or attempt == 2:
+                    raise
+                time.sleep(0.2 * (attempt + 1))
+
     try:
-        conn = pymysql.connect(**config, **({'bind_address': bind} if bind else {}))
+        conn = establish(dict(config, **({'bind_address': bind} if bind else {})))
     except pymysql.OperationalError as exc:
         # A DHCP change can invalidate the preferred local address. Retry only
         # connection establishment, never replay SQL or retry rejected credentials.
         if not bind or exc.args[0] not in (2003, 2013):
             raise
-        conn = pymysql.connect(**config)
+        conn = establish(config)
     if readonly:
         with conn.cursor() as cur:
             cur.execute('START TRANSACTION READ ONLY')
