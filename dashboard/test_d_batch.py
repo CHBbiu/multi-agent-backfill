@@ -207,6 +207,18 @@ class RangeTests(unittest.TestCase):
                   account=(7495333522684546038,'WIS US Store'))
         self.assertFalse(d_batch.candidates(self.db,'2026-12-13',self.now,True))
 
+    def test_timed_out_adjacent_day_does_not_poison_new_finance_gap(self):
+        account=(7495805375576902554,'WIS.VN')
+        for i, period in enumerate(('2026-12-10','2026-12-11','2026-12-12'), 1):
+            self.add(i,'rpa_D','voyage:tiktok_vn_finance_transactions',
+                     account_id=account[0],account_name=account[1],period=period)
+        with self.db:
+            self.db.execute("UPDATE gap SET state='timed_out' WHERE id=1")
+        plans = d_batch.candidates(self.db, '2026-12-13', self.now, True)
+        self.assertNotIn(1, plans)
+        self.assertEqual(plans[2]['start'], '2026-12-11')
+        self.assertEqual(plans[2]['end'], '2026-12-12')
+
     def test_wrong_window_stays_in_original_session(self):
         self.seed()
         req, = self.running().values()

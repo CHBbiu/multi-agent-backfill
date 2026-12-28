@@ -250,6 +250,12 @@ def record_receipt_events(db, gap, ref, receipt):
                                outcome='accepted', evidence={key: receipt.get(key)
                                for key in ('request_id', 'session', 'accepted') if receipt.get(key)})
     result = receipt.get('result')
+    # I's project receiver may keep the real source run in one terminal
+    # ``backfill_runs`` item while omitting the top-level id. Normalize the
+    # same result used by finalization before recording the admission event so
+    # the durable lifecycle shows the real run id as well.
+    if isinstance(result, dict) and (receipt.get('req') or {}).get('source') == I_SOURCE:
+        result = i_result.normalize(result)
     if not isinstance(result, dict):
         return
     if result.get('started') is True and result.get('run_id'):

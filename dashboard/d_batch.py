@@ -42,7 +42,7 @@ def candidates(db, report_day, now, indexed):
         LEFT JOIN indexed_gap i ON i.gap_id=g.id
         LEFT JOIN history h ON h.rowid=(SELECT rowid FROM history WHERE gap_id=g.id
                                          ORDER BY ended DESC,rowid DESC LIMIT 1)
-        WHERE g.source='rpa_D' AND g.state NOT IN ('closed','recovered')
+        WHERE g.source='rpa_D' AND g.state NOT IN ('closed','recovered','timed_out')
           AND substr(json_extract(g.payload,'$.reported_at'),1,10)=?
         ORDER BY g.period,g.id""",(report_day,)):
         row = json.loads(g['payload'])

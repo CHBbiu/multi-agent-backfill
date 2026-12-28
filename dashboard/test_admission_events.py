@@ -66,6 +66,28 @@ class AdmissionEventTests(unittest.TestCase):
                                   (gap['id'],)).fetchone()
         self.assertEqual(no_start['reason_code'], 'scheduled_task_running')
 
+    def test_i_nested_terminal_run_creates_started_event_with_real_run_id(self):
+        gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
+        with self.db:
+            dispatch.record_receipt_events(self.db, gap, 'ref-i', {
+                'req': {'source': 'rpa_I'},
+                'request_id': 'request-i',
+                'session': 'session-i',
+                'result': {
+                    'started': True, 'terminal': True, 'round_finished': True,
+                    'status': 'failed', 'availability': 'UNKNOWN',
+                    'backfill_runs': [{
+                        'run_id': 'real-i-run', 'started': True,
+                        'terminal': True, 'status': 'failed',
+                    }],
+                },
+            })
+        event = self.db.execute(
+            "SELECT * FROM admission_event WHERE gap_id=? AND stage='started'",
+            (gap['id'],)).fetchone()
+        self.assertIsNotNone(event)
+        self.assertEqual(json.loads(event['evidence'])['run_id'], 'real-i-run')
+
     def test_scheduler_fault_is_recorded_without_business_failure(self):
         gap = self.db.execute('SELECT * FROM gap WHERE ledger=101').fetchone()
         with self.db:
