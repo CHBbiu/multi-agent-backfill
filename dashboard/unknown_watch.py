@@ -34,6 +34,10 @@ LOG = logging.getLogger('unknown-watch')
 def open_state(path):
     db = sqlite3.connect(path, timeout=15)
     db.row_factory = sqlite3.Row
+    # The indexed monitor and dispatcher intentionally share one WAL state
+    # database.  A short writer transaction should make the other side wait
+    # instead of failing the whole scan with "database is locked".
+    db.execute('PRAGMA busy_timeout=60000')
     db.execute('PRAGMA temp_store=MEMORY')
     db.execute('PRAGMA journal_mode=WAL')
     db.executescript("""

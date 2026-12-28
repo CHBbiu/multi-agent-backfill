@@ -3597,6 +3597,9 @@ def worker_db():
     """Only the coordinator runs migrations. Workers never share a connection."""
     db=sqlite3.connect((RUNTIME/'state.sqlite3').as_uri()+'?mode=rw',uri=True,timeout=15)
     db.row_factory=sqlite3.Row
+    # Worker checks share the coordinator's WAL database.  Wait through a
+    # short coordinator/monitor write instead of dropping the pending flight.
+    db.execute('PRAGMA busy_timeout=60000')
     db.execute('PRAGMA temp_store=MEMORY')
     return db
 
